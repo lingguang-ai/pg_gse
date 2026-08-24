@@ -1,0 +1,5 @@
+comment = 'Chinese full-text tokenization (GSE-style segmenter) for pg_textsearch BM25'
+default_version = '0.1.0'
+module_pathname = '$libdir/pg_gse'
+relocatable = false
+superuser = true

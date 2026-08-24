@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  docker-pg-matrix:
+    name: Docker build + live DB test (PostgreSQL ${{ matrix.pg_major }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_major: ["17", "18"]
+    env:
+      DOCKER_BUILDKIT: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ~14 GB free on ubuntu-latest; large base images + build artifacts eat it.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Cross-platform Docker verification (PostgreSQL ${{ matrix.pg_major }})
+        # The Dockerfile bakes in: Linux compile, release packaging,
+        # pg_textsearch build, and live-database M1 (tokenizer) + M2 (BM25)
+        # tests whose expected output is grep-checked. Any failure fails CI.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: PG_MAJOR=${{ matrix.pg_major }}
+          tags: pg_gse-ci:pg${{ matrix.pg_major }}
+          load: true
+          cache-from: type=gha,scope=pg${{ matrix.pg_major }}
+          cache-to: type=gha,mode=max,scope=pg${{ matrix.pg_major }}
+
+      # keep the runner lean for the matrix siblings
+      - name: Prune build cache
+        run: docker system prune -af || true

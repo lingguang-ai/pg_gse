@@ -1,0 +1,41 @@
+[package]
+name = "pg_gse"
+version = "0.1.0"
+edition = "2021"
+description = "Chinese full-text tokenization (GSE-style segmenter) for PostgreSQL, designed to plug into pg_textsearch BM25"
+license = "PostgreSQL"
+repository = "https://github.com/smoothdvd/pg_gse"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[package.metadata.pgrx]
+# tells cargo-pgrx where the extension control file lives
+control-file = "pg_gse.control"
+
+[features]
+default = ["pg17"]
+# pgrx version features — enable exactly one
+pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
+pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
+pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+# Option B: swap the segmentation engine for a true go-gse port
+gse-engine = []
+pg_test = []
+
+[dependencies]
+pgrx = "0.16"
+once_cell = "1"
+jieba-rs = "0.10"
+anyhow = "1"
+
+[dev-dependencies]
+pgrx-tests = "0.16"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 1
+panic = "abort"

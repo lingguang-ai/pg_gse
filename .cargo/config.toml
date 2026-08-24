@@ -1,0 +1,8 @@
+# pgrx cdylib on macOS: Postgres symbols (_pstrdup, _MemoryContextAlloc, ...)
+# are resolved at LOAD time by the Postgres backend, not at link time.
+#
+# Scoped to macOS targets only: on Linux, `-undefined dynamic_lookup` is not a
+# valid GNU ld flag (Postgres leaves those symbols undefined on Linux anyway,
+# so no flag is needed at all).
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-args=-Wl,-undefined,dynamic_lookup"]
