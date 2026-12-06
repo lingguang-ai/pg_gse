@@ -1,10 +1,17 @@
 [package]
 name = "pg_gse"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Chinese full-text tokenization (GSE-style segmenter) for PostgreSQL, designed to plug into pg_textsearch BM25"
+authors = ["smoothdvd <madfxgao@gmail.com>"]
+description = "Full native Rust GSE Chinese/multilingual full-text tokenizer for PostgreSQL with real-time zero-reconnect custom dictionary sync and pg_textsearch BM25 support"
 license = "PostgreSQL"
+readme = "README.md"
 repository = "https://github.com/smoothdvd/pg_gse"
+homepage = "https://github.com/smoothdvd/pg_gse"
+documentation = "https://github.com/smoothdvd/pg_gse#readme"
+keywords = ["postgresql", "pgrx", "chinese", "tokenizer", "bm25"]
+categories = ["database", "text-processing"]
+build = "build.rs"
 
 [lib]
 crate-type = ["cdylib", "lib"]
@@ -21,18 +28,27 @@ pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
-# Option B: swap the segmentation engine for a true go-gse port
+# Native GSE engine is now always enabled as the primary engine; kept for feature compatibility.
 gse-engine = []
 pg_test = []
 
 [dependencies]
 pgrx = "0.16"
 once_cell = "1"
-jieba-rs = "0.10"
+rustc-hash = "2.1"
+unicode-normalization = "0.1"
 anyhow = "1"
+
+[build-dependencies]
+libflate = "2.3"
+rustc-hash = "2.1"
 
 [dev-dependencies]
 pgrx-tests = "0.16"
+jieba-rs = "0.10"
+
+[profile.dev.build-override]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

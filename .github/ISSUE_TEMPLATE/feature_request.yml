@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest a new GSE capability, PostgreSQL integration, or performance improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / Problem
+      description: What search, segmentation, or operational problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed SQL API / Behavior
+      description: Sketch the SQL function signature, GUC, or configuration behavior you have in mind.
+    validations:
+      required: false

@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a bug, crash, segmentation issue, or pool sync issue in pg_gse
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal SQL Reproduction
+      description: Paste a minimal SQL snippet (and sample input text) that reproduces the issue.
+      render: sql
+    validations:
+      required: true
+  - type: input
+    id: pg_version
+    attributes:
+      label: PostgreSQL Version & OS
+      placeholder: "e.g., PostgreSQL 18.7 on Ubuntu 24.04 x86_64"
+    validations:
+      required: true
+  - type: input
+    id: gse_version
+    attributes:
+      label: pg_gse Version & shared_preload_libraries
+      placeholder: "e.g., pg_gse 0.2.0, shared_preload_libraries = 'pg_textsearch,pg_gse'"
+    validations:
+      required: true

@@ -3,4 +3,10 @@ target
 *.log
 .DS_Store
 README.md
+README_CN.md
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md
+CODE_OF_CONDUCT.md
+plans.md
 docs

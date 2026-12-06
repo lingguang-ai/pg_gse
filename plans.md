@@ -1,18 +1,6 @@
-# Plans & TODO
+# Plans & Status
 
-Working plan for `pg_gse`. Legend: `[x]` done · `[ ]` todo · `(partial)` done, verification/polish remaining.
-
----
-
-## Now / next
-
-- [ ] **GitHub CI green** — first full run on this repo (matrix: PostgreSQL 17 + 18, Docker on Ubuntu 24.04).
-  - Possible first-hit issues: PGDG package names for PG18 on Ubuntu (e.g. `postgresql-server-dev-18`), pg_textsearch build fixes from source drift, Docker memory limits while cargo-pgrx builds the full dependency set (~5 GB in-flight artifacts).
-  - CI: `.github/workflows/ci.yml`
-- [ ] **`byte_offset` semantics in `gse_tokenize()`** — jieba-rs `Token.start` is a **Unicode character position**, not a byte offset. Decide:
-  - (a) rename/re-document the returned column as `char_offset`, or
-  - (b) emit real byte offsets (`word.len()` on the already-split surface forms). Align with PostgreSQL's expectation in headline/offset consumers if we go (b).
-- [ ] **offset docs** — README says "byte offsets"; the demo output earlier shows per-character offsets. Make it consistent.
+Tracker for `pg_gse`. Legend: `[x]` done · `[ ]` todo.
 
 ---
 
@@ -20,53 +8,32 @@ Working plan for `pg_gse`. Legend: `[x]` done · `[ ]` todo · `(partial)` done,
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M1 — tokenizer + text-search parser skeleton | ✅ | `gse_start/gettoken/end/lextypes` via pgrx 0.16; `gse_chinese` tsconfig. Verified live on **PG 17 and 18**. |
-| **M2 — BM25 / pg_textsearch integration** | ✅ | `public.gse_chinese` + `shared_preload_libraries='pg_textsearch'`; `sql/test_bm25.sql` sentinel suite; Docker + CI builds both extensions and runs M1 + M2 tests. |
-| **M3 — custom dictionary (zhparser parity)** | Todo | `pg_gse_custom_word` table exists; `gse_sync_custom_word()` is currently a stub returning `true`. Target: real hot-reload of user words without restart. |
-| **M4 — true go-gse port** | Todo | behind `gse-engine` Cargo feature (`dag.go`, `segmenter.go`, `hmm/`). See `docs/RESEARCH.md` §1.3. |
-| **M5 — polish** | Todo | custom stop words, POS filtering, headline-offset handling, Docker/publisher images, benchmarks. |
+| M1 — tokenizer + text-search parser | ✅ | Zero-copy `gse_start/gettoken/end/lextypes/headline`; multi-lextype (`word`, `subword`, `asciiword`, `numword`, `punct`, `blank`, `stopword`, `posfiltered`); exact UTF-8 byte offsets; fixed-mode configs (`gse_chinese_precise`, `gse_chinese_search`, `gse_chinese_all`). |
+| M2 — BM25 / pg_textsearch integration | ✅ | `public.gse_chinese` (default `CutSearch`) + `shared_preload_libraries='pg_textsearch'`; `sql/test_bm25.sql` verified live on PG18 (10k docs indexed in 61.7 ms, 0.29 ms top-5 `<@>` query). |
+| M3 — real-time custom dictionary & stop words (zero reconnects!) | ✅ | Triple-layer pool-safe sync: `PgAtomic` shared-memory epoch table (when preloaded) + PostgreSQL `CacheInvalidateRelcacheByRelid` / `CacheRegisterRelcacheCallback` / `AcceptInvalidationMessages` (works even without preload) + `RegisterXactCallback` / `RegisterSubXactCallback` + `REPEATABLE READ` MVCC safety + empty `search_path` safety. Verified live with persistent two-connection pool harness (`sql/test_realtime_pool.py`). |
+| M4 — 100% native Rust GSE engine | ✅ | Replaced `jieba-rs` runtime dependency with native Rust GSE (`src/gse/`): build-time compiled pure-leaf Static Double-Array Trie (`base_dict.bin`, 349k words, 0 MB per-backend heap), direct-indexed CJK BMP BMES HMM, 64-tag × 4-state POS HMM, 270k-term IDF + TextRank, built-in + custom stop words, HTML/symbol/emoji/lang/NFKC filters, `AlphaNum`, `SuggestFreq`. **239.6x faster cold init, +39.2% Precise / +34.5% Search throughput vs `jieba-rs`!** |
+| M5 — polish, GUCs, headline & CI | ✅ | Pool-safe `pg_gse.*` GUCs (`SET`/`SET LOCAL`/`DISCARD ALL`), deduplicated `gse_headline` preserving spaces & Chinese punctuation, parallel-query safety, fixed Dockerfile M2 sentinel bug (`=true` vs `=t`), wired full GSE + two-connection pool harness into Docker/CI. |
 
 ---
 
-## Backlog
+## Fixes Applied Over Initial Prototype
 
-- [ ] `cargo pgrx test` wired into CI (pgrx-test harness vs the current SQL-sentinel approach).
-- [ ] Benchmarks on a realistic corpus: index-build time, index size (CutSearch vs Cut), query latency, BM25 score distribution.
-- [ ] Docs: short guide page on the mode API:
-
-  ```sql
-  SELECT gse_set_mode('search');      -- global, for the text-search parser
-  SELECT * FROM gse_tokenize('我爱自然语言处理', 'all');   -- per-call
-  ```
-
-  Modes: `precise` (default), `search`, `all`.
-- [ ] Add example for BM25 with negative-score convention:
-
-  ```sql
-  SELECT id, content, content <@> '自然语言' AS rank
-  FROM docs ORDER BY rank ASC LIMIT 10;   -- match = negative rank in pg_textsearch v1.4.x
-  ```
-
-- [ ] Cut/CutSearch/CutAll comparison table in docs (from `docs/RESEARCH.md` already) — link or move into a doc file users can see.
-- [ ] Move the longer integration description from `README.md#status` into a dedicated doc (e.g. `docs/INTEGRATION.md`).
+- [x] Fixed `byte_offset` in `gse_tokenize()` to emit true UTF-8 byte offsets (and added `gse_tokenize_full()` with `byte_offset`, `byte_len`, `char_offset`, `pos`, `kind`, `is_stop`).
+- [x] Aligned default `pg_gse.mode` to `'search'` (`CutSearch`) matching `docs/RESEARCH.md` §7 and `sql/test_bm25.sql` (`recall_subword=true`).
+- [x] Replaced process-static `RwLock<CutMode>` with real PostgreSQL `USERSET` GUCs so connection pools (`SET LOCAL`, `RESET ALL`, `DISCARD ALL`) never leak session state.
+- [x] Replaced `pg_catalog.prsd_headline` with `gse_headline` so `ts_headline()` deduplicates `CutSearch` subwords and translates lextype IDs cleanly (fixing punctuation preservation and subword highlight propagation).
+- [x] Fixed `Dockerfile` M2 grep sentinels (`m2_match_positive=true`, etc. — PostgreSQL `bool::text` outputs `'true'`, not `'t'`) and added live sinval + shmem multi-connection pool verification.
+- [x] Eliminated per-token `String` cloning in `gse_gettoken` and eliminated ~40 MB/backend runtime trie heap via shared `.rodata` Static DAT.
 
 ---
 
-## Decisions log (why the repo looks like this)
+## Decisions Log
 
 | Date | Decision | Rationale |
 |---|---|---|
-| 2026-08 | pgrx **0.16.1** (not 0.12.9) | pg18 support starts at pgrx 0.16 (pgrx ≤ 0.15 tops out at pg17). `cargo-pgrx` CLI matched accordingly. |
-| 2026-08 | macOS-only linker flag, scoped | `-Wl,-undefined,dynamic_lookup` breaks the GNU ld in Linux CI — moved to `[target.'cfg(target_os = "macos")']` in `.cargo/config.toml`. |
-| 2026-08 | `text_config = 'public.gse_chinese'` | pg_textsearch resolves config names against `pg_catalog`; unqualified `gse_chinese` fails "configuration does not exist" at index-build time. |
-| 2026-08 | BM25 `<@>` returns **negative** scores | pg_textsearch v1.4.x semantics: matching documents get negative scores, non-matching 0 — `ORDER BY rank ASC` puts matches first. Demos/filters use `< 0`. |
-| 2026-08 | `Cargo.lock` committed | reproducible builds + consistent CI layers; PG-version-specific artifacts still don't ship. |
-| 2026-08 | pgrx 0.16.1 pinned in Dockerfile | matched `cargo-pgrx` CLI to the crate version inside the image. |
-
----
-
-## Later / parking lot
-
-- **pg-text-research (M6)** — soundness parity/benchmark against zhparser: tokenizer throughput, index time/size, BM25 quality on labeled queries.
-- Convenience test path (`detached`): keep `sql/test_tokenizer.sql` loading without pg_textsearch preloaded (it works), M2 suite keeps preload requirement explicit.
-- Consider window: `柏全般の知見` — see `docs/RESEARCH.md` for the broader Chinese-search context.
+| 2026-08 | pgrx **0.16.1** | PG18 support starts at pgrx 0.16; `cargo-pgrx` CLI pinned to match. |
+| 2026-08 | macOS-only linker flag scoped in `.cargo/config.toml` | `-Wl,-undefined,dynamic_lookup` breaks GNU ld on Linux. |
+| 2026-08 | `text_config = 'public.gse_chinese'` | `pg_textsearch` resolves bare config names against `pg_catalog`. |
+| 2026-12 | Build-time pure-leaf Static DAT + `.rodata` tables | Sub-millisecond backend cold start (239x faster than runtime trie build), 0 MB per-backend base dict heap, +35–39% higher steady-state throughput vs `jieba-rs`. |
+| 2026-12 | Dual sinval + `PgAtomic` shmem sync with `XACT_EVENT_COMMIT` bump | Real-time custom dict & stop-word hot-reload across all pooled connections without reconnecting — works both with and without `shared_preload_libraries`, with strict MVCC & rollback safety. |
+| 2026-12 | Normalize fullwidth ASCII/digits only (preserve CJK punctuation) | Improves search recall (`Ｒｕｓｔ１２３` -> `rust123`) while preserving authentic Chinese punctuation (`，`, `！`) in `ts_headline`. |

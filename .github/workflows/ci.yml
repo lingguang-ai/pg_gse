@@ -5,21 +5,24 @@ on:
     branches: [main, master]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   docker-pg-matrix:
-    name: Docker build + live DB test (PostgreSQL ${{ matrix.pg_major }})
+    name: Build, lint & live DB test (PostgreSQL ${{ matrix.pg_major }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        pg_major: ["17", "18"]
+        pg_major: ["16", "17", "18"]
     env:
       DOCKER_BUILDKIT: 1
 
     steps:
       - uses: actions/checkout@v4
 
-      # ~14 GB free on ubuntu-latest; large base images + build artifacts eat it.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
@@ -27,10 +30,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Cross-platform Docker verification (PostgreSQL ${{ matrix.pg_major }})
-        # The Dockerfile bakes in: Linux compile, release packaging,
-        # pg_textsearch build, and live-database M1 (tokenizer) + M2 (BM25)
-        # tests whose expected output is grep-checked. Any failure fails CI.
+      - name: Build & verify PostgreSQL ${{ matrix.pg_major }} image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -40,6 +40,25 @@ jobs:
           cache-from: type=gha,scope=pg${{ matrix.pg_major }}
           cache-to: type=gha,mode=max,scope=pg${{ matrix.pg_major }}
 
-      # keep the runner lean for the matrix siblings
+      - name: Smoke-test runtime PostgreSQL ${{ matrix.pg_major }} container
+        run: |
+          docker run -d --name pg_smoke \
+            -e POSTGRES_PASSWORD=postgres \
+            pg_gse-ci:pg${{ matrix.pg_major }} \
+            -c shared_preload_libraries='pg_gse'
+          for i in $(seq 1 30); do
+            if docker exec pg_smoke pg_isready -U postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec pg_smoke psql -U postgres -v ON_ERROR_STOP=1 -c "
+            CREATE EXTENSION pg_gse;
+            SELECT gse_cut('我爱自然语言处理');
+            SELECT shmem_enabled, base_word_count > 300000 FROM gse_dict_status();
+          "
+          docker rm -f pg_smoke
+
       - name: Prune build cache
+        if: always()
         run: docker system prune -af || true

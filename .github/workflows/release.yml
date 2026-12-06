@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-packages:
+    name: Package pg_gse (PostgreSQL ${{ matrix.pg_major }}, linux-x86_64)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_major: ["16", "17", "18"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build & verify pg_gse for PostgreSQL ${{ matrix.pg_major }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: builder
+          build-args: PG_MAJOR=${{ matrix.pg_major }}
+          tags: pg_gse-builder:pg${{ matrix.pg_major }}
+          load: true
+          cache-from: type=gha,scope=pg${{ matrix.pg_major }}
+
+      - name: Extract extension tarball
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PG_MAJOR: ${{ matrix.pg_major }}
+        run: |
+          mkdir -p dist/pkg/lib dist/pkg/extension
+          cid=$(docker create pg_gse-builder:pg${PG_MAJOR})
+          docker cp "${cid}:/opt/pg_ext/lib/pg_gse.so" dist/pkg/lib/
+          docker cp "${cid}:/opt/pg_ext/extension/." dist/pkg/extension/
+          docker rm "${cid}"
+          rm -f dist/pkg/extension/pg_textsearch*
+          cp LICENSE data/NOTICE.md README.md dist/pkg/
+          tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-linux-x86_64.tar.gz" -C dist/pkg .
+          ls -lh dist/pg_gse-*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg_gse-pg${{ matrix.pg_major }}
+          path: dist/pg_gse-*.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-linux-packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum pg_gse-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" pg_gse-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" pg_gse-*.tar.gz SHA256SUMS.txt \
+              --title "pg_gse ${TAG}" \
+              --generate-notes
+          fi

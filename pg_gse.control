@@ -1,5 +1,5 @@
-comment = 'Chinese full-text tokenization (GSE-style segmenter) for pg_textsearch BM25'
-default_version = '0.1.0'
+comment = 'Full native Rust GSE Chinese/multilingual tokenizer for PostgreSQL & pg_textsearch BM25'
+default_version = '0.2.0'
 module_pathname = '$libdir/pg_gse'
 relocatable = false
 superuser = true
