@@ -157,8 +157,8 @@ impl HmmModel {
         }
 
         // t = 1..n
-        for t in 1..n {
-            let em = self.emit_probs(scratch.chars[t].1);
+        for (t, &(_, ch)) in scratch.chars.iter().enumerate().take(n).skip(1) {
+            let em = self.emit_probs(ch);
             let prev_row = (t - 1) * 4;
             let cur_row = t * 4;
             for y in 0..4 {

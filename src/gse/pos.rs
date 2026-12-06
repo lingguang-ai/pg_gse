@@ -224,9 +224,15 @@ impl PosModel {
                 // Find best prev state and emit Single "x" or first allowed Single state.
                 let mut best_pi = 0usize;
                 let mut best_sc = f64::NEG_INFINITY;
-                for pi in prev_start..prev_end {
-                    if scratch.scores[pi] > best_sc {
-                        best_sc = scratch.scores[pi];
+                for (pi, &sc) in scratch
+                    .scores
+                    .iter()
+                    .enumerate()
+                    .take(prev_end)
+                    .skip(prev_start)
+                {
+                    if sc > best_sc {
+                        best_sc = sc;
                         best_pi = pi - prev_start;
                     }
                 }
@@ -259,9 +265,15 @@ impl PosModel {
             }
         }
         if !found_terminal {
-            for pi in last_start..last_end {
-                if scratch.scores[pi] > best_score {
-                    best_score = scratch.scores[pi];
+            for (pi, &sc) in scratch
+                .scores
+                .iter()
+                .enumerate()
+                .take(last_end)
+                .skip(last_start)
+            {
+                if sc > best_score {
+                    best_score = sc;
                     best_idx = pi - last_start;
                 }
             }
