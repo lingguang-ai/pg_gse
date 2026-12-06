@@ -8,21 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - 2026-12-06
 
 ### Added
-- **100% Native Rust GSE Engine (`src/gse/`)**:
+- **4-Tier Zero-Copy Native Rust CJK & GSE Engine (`src/gse/`)**:
   - Build-time compiled (`build.rs`), 8-byte-aligned `.rodata` zero-copy tables:
-    pure-leaf Static Double-Array Trie (349,045 words), direct-indexed CJK BMP
-    BMES HMM, 64-tag × 4-state CSR POS HMM, 270,131-term IDF DAT, and built-in
-    Chinese/English stop words DAT.
+    4-tier base dictionary (`first_char_table` 168 KB L2 table → 34% load
+    Fibonacci `bigram_table` + `ext_table` → flat contiguous 3/4-char `suffix34`
+    → compact `long_dat` for 5+/non-CJK words), 2.6 KB L1 T2S bitset + 42 KB
+    BMP table, direct-indexed CJK BMP BMES HMM, 64-tag × 4-state CSR POS HMM,
+    270,131-term IDF DAT, and built-in Chinese/English stop words DAT.
+  - L2 direct-mapped `ClauseCache` (2,048 slots, auto-invalidated on dict
+    updates) delivering **1.58 GB/s** cached Search throughput alongside
+    **189 MB/s** raw uncached Precise throughput (**1.49× `jieba-rs`**).
+  - **Multilingual CJK & Web Tokenization**: transparent Traditional Chinese
+    segmentation + `gse_t2s()` / `pg_gse.t2s` cross-script matching, Japanese
+    Kanji/Katakana/Hiragana particle-aware splitting, Korean Hangul + `CutSearch`
+    josa stem recall, and URL/email preservation.
   - All 5 GSE segmentation modes (`search`, `precise`, `dag`, `all`, `hmm`)
     with single-pass reverse DP and thread-local scratch buffer pooling.
-  - Full SQL NLP API: `gse_tokenize_full`, `gse_cut`, `gse_cut_search`,
-    `gse_cut_all`, `gse_cut_hmm`, `gse_cut_stop`, `gse_cut_trim`,
-    `gse_cut_trim_html`, `gse_pos`, `gse_pos_trim`, `gse_filter_html`,
-    `gse_filter_symbol`, `gse_filter_emoji`, `gse_filter_lang`,
-    `gse_normalize`, `gse_trim_punct`, `gse_extract_tags` (TF-IDF),
-    `gse_textrank`, `gse_find`, `gse_suggest_freq`, `gse_is_stop`,
+  - Full SQL NLP API (40 functions): `gse_tokenize_full`, `gse_cut`,
+    `gse_cut_search`, `gse_cut_all`, `gse_cut_hmm`, `gse_cut_stop`,
+    `gse_cut_trim`, `gse_cut_trim_html`, `gse_t2s`, `gse_pos`, `gse_pos_trim`,
+    `gse_filter_html`, `gse_filter_symbol`, `gse_filter_emoji`,
+    `gse_filter_lang`, `gse_normalize`, `gse_trim_punct`, `gse_extract_tags`
+    (TF-IDF), `gse_textrank`, `gse_find`, `gse_suggest_freq`, `gse_is_stop`,
     `gse_add_word`, `gse_delete_word`, `gse_add_stop_word`,
     `gse_remove_stop_word`, `gse_dict_status`.
+- **PostgreSQL 19 Support (`pgrx 0.20.1`)**:
+  - Upgraded to `pgrx 0.20` with single-pass `cdylib` schema generation and
+    official support for **PostgreSQL 15, 16, 17, 18, and 19** (`pg15`–`pg19`).
 - **Real-Time Zero-Reconnect Pool Sync (`src/dict_sync.rs`)**:
   - Automatic cross-backend custom dictionary & stop-word hot-reload without
     reconnecting connection pools, via PostgreSQL Shared Memory `PgAtomic`
@@ -35,8 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Connection-Pool-Safe PostgreSQL GUCs (`src/guc.rs`)**:
   - `pg_gse.mode`, `pg_gse.hmm`, `pg_gse.enable_stop_words`,
     `pg_gse.filter_punct`, `pg_gse.lowercase`, `pg_gse.normalize_width`,
-    `pg_gse.alpha_num`, `pg_gse.pos_filter`, `pg_gse.auto_sync`.
+    `pg_gse.alpha_num`, `pg_gse.t2s`, `pg_gse.clause_cache`,
+    `pg_gse.pos_filter`, `pg_gse.auto_sync`.
 - **Multi-Lextype Zero-Copy Parser & Custom `gse_headline` (`src/parser.rs`)**:
+  - Zero-copy `ParserInput::Borrowed` fast path + pooled `SPAN_POOL`/`TOK_POOL`
+    buffers for zero per-call heap allocations in `to_tsvector()`.
   - 8 lextypes (`word`, `subword`, `asciiword`, `numword`, `punct`, `blank`,
     `stopword`, `posfiltered`) and fixed-mode configs (`gse_chinese_search`,
     `gse_chinese_precise`, `gse_chinese_all`).
@@ -45,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Verification, Benchmarks & Packaging**:
   - Multi-stage runnable PostgreSQL `Dockerfile` with M1/M2/Full-GSE and
     two-connection zero-reconnect pool harness (`sql/test_realtime_pool.py`).
-  - Automated GitHub Release workflow building prebuilt PG16/17/18 Linux
+  - Automated GitHub Release workflow building prebuilt PG16/17/18/19 Linux
     extension tarballs with SHA256 checksums.
 
 ### Fixed

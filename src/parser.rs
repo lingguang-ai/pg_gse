@@ -1,17 +1,9 @@
-//! PostgreSQL `TEXT SEARCH PARSER` FFI surface (zero-copy token emission,
-//! multi-lextype classification, and deduplicated `CutSearch` headline handler).
-//!
-//! LexTypes emitted:
-//!   1 (`word`)        — Primary CJK / dictionary / compound words (mapped to `simple`)
-//!   2 (`subword`)     — Search-mode 2/3-gram subwords (mapped to `simple`, deduplicated in `gse_headline`)
-//!   3 (`asciiword`)   — ASCII / Latin words (mapped to `simple`)
-//!   4 (`numword`)     — Numeric / decimal / version tokens (mapped to `simple`)
-//!   5 (`punct`)       — Punctuation & symbols (unmapped -> skipped in tsvector, preserved in ts_headline)
-//!   6 (`blank`)       — Whitespace runs (unmapped -> skipped in tsvector, preserved in ts_headline)
-//!   7 (`stopword`)    — Stop words when `pg_gse.enable_stop_words = on` (unmapped -> skipped in tsvector, preserved in ts_headline)
-//!   8 (`posfiltered`) — Tokens excluded by `pg_gse.pos_filter` (unmapped -> skipped in tsvector, preserved in ts_headline)
+//! PostgreSQL `TEXT SEARCH PARSER` FFI surface (zero-copy input borrowing,
+//! pooled token buffer reuse, multi-lextype classification, and deduplicated
+//! `CutSearch` headline handler).
 
 use core::ffi::{c_char, c_int};
+use std::cell::RefCell;
 
 use pgrx::datum::Internal;
 use pgrx::pg_sys;
@@ -20,7 +12,7 @@ use rustc_hash::FxHashSet;
 
 use crate::dict_sync;
 use crate::gse::text::normalize_text;
-use crate::gse::{CutMode, TokenKind, POS_MODEL};
+use crate::gse::{CutMode, TokenKind, TokenSpan, POS_MODEL, T2S_TABLE};
 use crate::guc;
 
 pub const WORD_TOKID: c_int = 1;
@@ -32,13 +24,46 @@ pub const BLANK_TOKID: c_int = 6;
 pub const STOPWORD_TOKID: c_int = 7;
 pub const POSFILTERED_TOKID: c_int = 8;
 
+/// Zero-copy input storage: borrows PostgreSQL's `buf` directly whenever the
+/// input is valid UTF-8 and requires no width or T2S rewriting!
+enum ParserInput {
+    Borrowed { ptr: *const u8, len: usize },
+    Owned(String),
+}
+
+impl ParserInput {
+    #[inline(always)]
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Borrowed { ptr, .. } => *ptr,
+            Self::Owned(s) => s.as_ptr(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed { ptr, len } => unsafe {
+                std::str::from_utf8_unchecked(core::slice::from_raw_parts(*ptr, *len))
+            },
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
 /// Per-parse state held inside PostgreSQL's parser memory context.
-/// Zero per-token heap allocations: `tokens` stores compact `(start, end, tokid)`
-/// byte spans pointing directly into `text`.
+/// Zero per-token heap allocations AND zero document copy on the fast path!
 pub struct GseParserState {
-    text: String,
+    input: ParserInput,
     tokens: Vec<(u32, u32, c_int)>,
     cursor: usize,
+}
+
+thread_local! {
+    /// Reusable backend-local pools so steady-state `to_tsvector()` / BM25
+    /// indexing performs ZERO heap allocations per document!
+    static SPAN_POOL: RefCell<Vec<TokenSpan>> = RefCell::new(Vec::with_capacity(256));
+    static TOK_POOL: RefCell<Vec<(u32, u32, c_int)>> = RefCell::new(Vec::with_capacity(256));
 }
 
 #[inline]
@@ -60,105 +85,168 @@ fn needs_width_normalization(s: &str) -> bool {
 }
 
 fn start_with_mode(buf: Internal, len: i32, fixed_mode: Option<CutMode>) -> Internal {
-    let raw_text = unsafe {
-        let ptr = buf.get::<u8>().expect("parser buffer");
-        let n = len.max(0) as usize;
-        let bytes = core::slice::from_raw_parts(ptr, n);
-        String::from_utf8_lossy(bytes).into_owned()
-    };
+    let n = len.max(0) as usize;
+    let ptr = unsafe { buf.get::<u8>().expect("parser buffer") };
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, n) };
 
     let norm_width = guc::current_normalize_width();
-    let text = if norm_width && needs_width_normalization(&raw_text) {
-        normalize_text(&raw_text, true, false)
-    } else {
-        raw_text
+    let do_t2s = guc::current_t2s();
+
+    // Fast path: valid UTF-8 with no width/T2S rewriting -> ZERO COPY!
+    let input = match core::str::from_utf8(bytes) {
+        Ok(s) => {
+            let need_w = norm_width && needs_width_normalization(s);
+            let need_t = do_t2s && T2S_TABLE.has_traditional(s);
+            if !need_w && !need_t {
+                ParserInput::Borrowed { ptr, len: n }
+            } else {
+                let mut owned = if need_w {
+                    normalize_text(s, true, false)
+                } else {
+                    s.to_string()
+                };
+                if need_t {
+                    owned = T2S_TABLE.convert(&owned);
+                }
+                ParserInput::Owned(owned)
+            }
+        }
+        Err(_) => {
+            let mut owned = String::from_utf8_lossy(bytes).into_owned();
+            if norm_width && needs_width_normalization(&owned) {
+                owned = normalize_text(&owned, true, false);
+            }
+            if do_t2s && T2S_TABLE.has_traditional(&owned) {
+                owned = T2S_TABLE.convert(&owned);
+            }
+            ParserInput::Owned(owned)
+        }
     };
 
     let mode = fixed_mode.unwrap_or_else(guc::current_mode);
     let use_hmm = guc::current_hmm();
     let alpha_num = guc::current_alpha_num();
+    let use_cache = guc::current_clause_cache();
     let filter_stop = guc::current_enable_stop_words();
     let filter_punct = guc::current_filter_punct();
     let pos_filter_list = guc::current_pos_filter();
     let has_pos_filter = !pos_filter_list.is_empty();
 
-    let tokens: Vec<(u32, u32, c_int)> = dict_sync::with_fresh_engine(|eng| {
-        let spans = eng.cut_spans(&text, mode, use_hmm, alpha_num, true);
-        let stop = eng.stop_view();
-        let dict = eng.dict_view();
-        let pos_set: FxHashSet<&str> = if has_pos_filter {
-            pos_filter_list.iter().map(|s| s.as_str()).collect()
+    let text = input.as_str();
+    let mut out = TOK_POOL.with(|cell| {
+        let mut v = cell.borrow_mut();
+        if v.capacity() > 0 {
+            let mut taken = std::mem::take(&mut *v);
+            taken.clear();
+            taken
         } else {
-            FxHashSet::default()
-        };
+            Vec::with_capacity((text.len() / 4).max(16))
+        }
+    });
 
-        let mut out = Vec::with_capacity(spans.len());
-        for sp in spans {
-            let tok = sp.as_str(&text);
-            let tokid = match sp.kind {
-                TokenKind::Blank => BLANK_TOKID,
-                TokenKind::Punct => {
-                    if filter_punct {
-                        PUNCT_TOKID
-                    } else {
-                        WORD_TOKID
-                    }
-                }
-                TokenKind::Subword => {
-                    if filter_stop && stop.is_stop(tok) {
-                        STOPWORD_TOKID
-                    } else if has_pos_filter {
-                        let tag = POS_MODEL.classify_token(&dict, tok);
-                        if pos_set.contains(tag) {
-                            POSFILTERED_TOKID
-                        } else {
-                            SUBWORD_TOKID
+    dict_sync::with_fresh_engine(|eng| {
+        SPAN_POOL.with(|scell| {
+            let mut spans = scell.borrow_mut();
+            eng.cut_spans_into(text, mode, use_hmm, alpha_num, true, use_cache, &mut spans);
+
+            // Ultra-fast path when stop-word and POS filters are off (default for BM25).
+            if !filter_stop && !has_pos_filter {
+                out.reserve(spans.len());
+                for sp in spans.iter() {
+                    let tokid = match sp.kind {
+                        TokenKind::Word => WORD_TOKID,
+                        TokenKind::Subword => SUBWORD_TOKID,
+                        TokenKind::AsciiWord => ASCIIWORD_TOKID,
+                        TokenKind::NumWord => NUMWORD_TOKID,
+                        TokenKind::Punct => {
+                            if filter_punct {
+                                PUNCT_TOKID
+                            } else {
+                                WORD_TOKID
+                            }
                         }
-                    } else {
-                        SUBWORD_TOKID
-                    }
+                        TokenKind::Blank => BLANK_TOKID,
+                    };
+                    out.push((sp.start, sp.end, tokid));
                 }
-                TokenKind::AsciiWord => {
-                    if filter_stop && stop.is_stop(tok) {
-                        STOPWORD_TOKID
-                    } else if has_pos_filter && pos_set.contains("eng") {
-                        POSFILTERED_TOKID
-                    } else {
-                        ASCIIWORD_TOKID
-                    }
-                }
-                TokenKind::NumWord => {
-                    if filter_stop && stop.is_stop(tok) {
-                        STOPWORD_TOKID
-                    } else if has_pos_filter && pos_set.contains("m") {
-                        POSFILTERED_TOKID
-                    } else {
-                        NUMWORD_TOKID
-                    }
-                }
-                TokenKind::Word => {
-                    if filter_stop && stop.is_stop(tok) {
-                        STOPWORD_TOKID
-                    } else if has_pos_filter {
-                        let tag = POS_MODEL.classify_token(&dict, tok);
-                        if pos_set.contains(tag) {
-                            POSFILTERED_TOKID
+                return;
+            }
+
+            let stop = eng.stop_view();
+            let dict = eng.dict_view();
+            let pos_set: FxHashSet<&str> = if has_pos_filter {
+                pos_filter_list.iter().map(|s| s.as_str()).collect()
+            } else {
+                FxHashSet::default()
+            };
+
+            out.reserve(spans.len());
+            for sp in spans.iter() {
+                let tok = sp.as_str(text);
+                let tokid = match sp.kind {
+                    TokenKind::Blank => BLANK_TOKID,
+                    TokenKind::Punct => {
+                        if filter_punct {
+                            PUNCT_TOKID
                         } else {
                             WORD_TOKID
                         }
-                    } else {
-                        WORD_TOKID
                     }
-                }
-            };
-            out.push((sp.start, sp.end, tokid));
-        }
-        out
+                    TokenKind::Subword => {
+                        if filter_stop && stop.is_stop(tok) {
+                            STOPWORD_TOKID
+                        } else if has_pos_filter {
+                            let tag = POS_MODEL.classify_token(&dict, tok);
+                            if pos_set.contains(tag) {
+                                POSFILTERED_TOKID
+                            } else {
+                                SUBWORD_TOKID
+                            }
+                        } else {
+                            SUBWORD_TOKID
+                        }
+                    }
+                    TokenKind::AsciiWord => {
+                        if filter_stop && stop.is_stop(tok) {
+                            STOPWORD_TOKID
+                        } else if has_pos_filter && pos_set.contains("eng") {
+                            POSFILTERED_TOKID
+                        } else {
+                            ASCIIWORD_TOKID
+                        }
+                    }
+                    TokenKind::NumWord => {
+                        if filter_stop && stop.is_stop(tok) {
+                            STOPWORD_TOKID
+                        } else if has_pos_filter && pos_set.contains("m") {
+                            POSFILTERED_TOKID
+                        } else {
+                            NUMWORD_TOKID
+                        }
+                    }
+                    TokenKind::Word => {
+                        if filter_stop && stop.is_stop(tok) {
+                            STOPWORD_TOKID
+                        } else if has_pos_filter {
+                            let tag = POS_MODEL.classify_token(&dict, tok);
+                            if pos_set.contains(tag) {
+                                POSFILTERED_TOKID
+                            } else {
+                                WORD_TOKID
+                            }
+                        } else {
+                            WORD_TOKID
+                        }
+                    }
+                };
+                out.push((sp.start, sp.end, tokid));
+            }
+        });
     });
 
     Internal::new(GseParserState {
-        text,
-        tokens,
+        input,
+        tokens: out,
         cursor: 0,
     })
 }
@@ -187,7 +275,7 @@ fn gse_start_all(buf: Internal, len: i32) -> Internal {
     start_with_mode(buf, len, Some(CutMode::All))
 }
 
-/// GETTOKEN: zero-copy pointer handoff into `GseParserState::text`.
+/// GETTOKEN: zero-copy pointer handoff directly into `ParserInput`.
 #[pg_extern(immutable, parallel_safe)]
 fn gse_gettoken(mut state: Internal, mut t: Internal, mut tlen: Internal) -> Internal {
     let st = unsafe { state.get_mut::<GseParserState>() }.expect("parser state");
@@ -195,11 +283,11 @@ fn gse_gettoken(mut state: Internal, mut t: Internal, mut tlen: Internal) -> Int
         return Internal::from(Some(pg_sys::Datum::from(0)));
     }
 
-    let (start, end, tokid) = st.tokens[st.cursor];
+    let (start, end, tokid) = unsafe { *st.tokens.get_unchecked(st.cursor) };
     st.cursor += 1;
 
     unsafe {
-        let ptr = st.text.as_ptr().add(start as usize) as *mut c_char;
+        let ptr = st.input.as_ptr().add(start as usize) as *mut c_char;
         let t_out = t.get_mut::<*mut c_char>().expect("t out-ptr");
         *t_out = ptr;
         let tlen_out = tlen.get_mut::<c_int>().expect("tlen out-ptr");
@@ -209,10 +297,23 @@ fn gse_gettoken(mut state: Internal, mut t: Internal, mut tlen: Internal) -> Int
     Internal::from(Some(pg_sys::Datum::from(tokid)))
 }
 
-/// END: no-op — `Internal` drops `GseParserState` when Postgres resets the
-/// parser memory context.
+/// END: return the token `Vec` capacity to the backend-local pool (up to 64k
+/// capacity to avoid retaining giant outlier allocations) for zero-alloc reuse.
 #[pg_extern(immutable, parallel_safe)]
-fn gse_end(_state: Internal) {}
+fn gse_end(mut state: Internal) {
+    if let Some(st) = unsafe { state.get_mut::<GseParserState>() } {
+        let mut toks = std::mem::take(&mut st.tokens);
+        if toks.capacity() <= 65_536 {
+            toks.clear();
+            TOK_POOL.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                if toks.capacity() > pool.capacity() {
+                    *pool = toks;
+                }
+            });
+        }
+    }
+}
 
 /// LEXTYPES: NULL(lexid 0)-terminated array of token categories.
 #[pg_extern(immutable, parallel_safe)]
@@ -248,9 +349,6 @@ fn gse_lextypes(_internal: Internal) -> Internal {
 /// HEADLINE: deduplicates overlapping `CutSearch` subwords (`SUBWORD_TOKID`)
 /// while propagating any query operand match to the parent `WORD_TOKID`, then
 /// delegates to PostgreSQL's `prsd_headline`.
-///
-/// This guarantees clean `ts_headline()` output with zero duplicated text even
-/// when indexing/highlighting in `search` mode!
 #[pg_extern(
     immutable,
     parallel_safe,
@@ -279,8 +377,6 @@ fn gse_headline(mut prs: Internal, opts: Internal, query: Internal) -> Internal 
             for read_idx in 0..n {
                 let mut entry = words[read_idx];
                 if entry.type_() == SUBWORD_TOKID as u32 {
-                    // Remember if any overlapping subword matched the query so we
-                    // can highlight the enclosing parent word cleanly!
                     if !entry.item.is_null() && pending_subword_item.is_null() {
                         pending_subword_item = entry.item;
                     }
@@ -294,9 +390,6 @@ fn gse_headline(mut prs: Internal, opts: Internal, query: Internal) -> Internal 
                 } else if entry.type_() != WORD_TOKID as u32 {
                     pending_subword_item = std::ptr::null_mut();
                 }
-                // Translate pg_gse lextype IDs into PostgreSQL `wparser_def.c`
-                // IDs expected by `prsd_headline`: 12 = BLANK (spaces & punct,
-                // preserved inside fragments), 2 = WORD (text tokens).
                 if entry.type_() == BLANK_TOKID as u32 || entry.type_() == PUNCT_TOKID as u32 {
                     entry.set_type(12);
                 } else {

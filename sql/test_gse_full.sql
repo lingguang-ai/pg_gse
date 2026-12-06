@@ -178,3 +178,46 @@ SELECT 'parallel_query_ok=' || (
 )::text;
 DROP TABLE pg_gse_par_test;
 RESET ALL;
+
+-- 17) Multilingual CJK (Traditional Chinese, Japanese, Korean), T2S & Web Tokens
+SELECT 't2s_func_ok=' || (gse_t2s('自然語言處理與資料庫引擎') = '自然语言处理与资料库引擎')::text;
+
+SELECT 'trad_auto_segment_ok=' || (
+    '自然語言' = ANY(gse_cut('自然語言處理與資料庫引擎'))
+    AND '處理' = ANY(gse_cut('自然語言處理與資料庫引擎'))
+    AND '自然' = ANY(gse_cut_search('自然語言處理與資料庫引擎'))
+)::text;
+
+SET pg_gse.t2s = on;
+SELECT 'guc_t2s_cross_script_ok=' || (
+    to_tsvector('gse_chinese', '自然語言處理是人工智慧的重要方向')
+    @@ to_tsquery('gse_chinese', '自然语言')
+)::text;
+RESET pg_gse.t2s;
+
+SELECT 'japanese_tokens_ok=' || (
+    'タワー' = ANY(gse_cut('東京タワーでラーメンを食べる'))
+    AND 'ラーメン' = ANY(gse_cut('東京タワーでラーメンを食べる'))
+    AND 'エンジン' = ANY(gse_cut('高速な検索エンジン'))
+)::text;
+
+SELECT 'korean_josa_stem_ok=' || (
+    '한국어를' = ANY(gse_cut('한국어를 처리하는 자연어 엔진'))
+    AND '한국어' = ANY(gse_cut_search('한국어를 처리하는 자연어 엔진'))
+    AND '자연어' = ANY(gse_cut('한국어를 처리하는 자연어 엔진'))
+)::text;
+
+SELECT 'url_and_email_ok=' || (
+    'https://github.com/smoothdvd/pg_gse' = ANY(gse_cut('访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com 获取帮助。'))
+    AND 'dev@example.com' = ANY(gse_cut('访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com 获取帮助。'))
+)::text;
+
+SET pg_gse.clause_cache = off;
+SELECT 'clause_cache_toggle_ok=' || (
+    to_tsvector('gse_chinese', '自然语言处理是人工智能的重要方向')
+    = (SELECT v FROM (
+        SELECT set_config('pg_gse.clause_cache', 'on', true),
+               to_tsvector('gse_chinese', '自然语言处理是人工智能的重要方向') AS v
+    ) sub)
+)::text;
+RESET ALL;

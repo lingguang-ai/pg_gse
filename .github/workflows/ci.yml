@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_major: ["16", "17", "18"]
+        pg_major: ["16", "17", "18", "19"]
     env:
       DOCKER_BUILDKIT: 1
 
@@ -55,6 +55,7 @@ jobs:
           docker exec pg_smoke psql -U postgres -v ON_ERROR_STOP=1 -c "
             CREATE EXTENSION pg_gse;
             SELECT gse_cut('我爱自然语言处理');
+            SELECT gse_t2s('自然語言處理');
             SELECT shmem_enabled, base_word_count > 300000 FROM gse_dict_status();
           "
           docker rm -f pg_smoke

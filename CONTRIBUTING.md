@@ -5,7 +5,7 @@ Thank you for your interest in contributing to `pg_gse`!
 ## Prerequisites
 
 - Rust stable toolchain (`rustup`)
-- `cargo-pgrx` matching `Cargo.toml` (`cargo install cargo-pgrx --version 0.16.1 --locked`)
+- `cargo-pgrx` matching `Cargo.toml` (`cargo install cargo-pgrx --version 0.20.1 --locked`)
 - PostgreSQL 14–18 headers (`postgresql-server-dev-<major>` on Debian/Ubuntu, `brew install postgresql@18` on macOS)
 - Python 3 (for the multi-connection real-time pool test harness)
 

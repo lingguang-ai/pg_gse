@@ -1,12 +1,19 @@
 //! Compile-time dictionary and statistical model builder for `pg_gse`.
 //!
-//! Reads the gzipped GSE/Jieba dictionaries in `data/` and compiles them into
-//! zero-copy aligned binary tables in `OUT_DIR`:
-//!   - `base_dict.bin`  : Static Double-Array Trie + word frequencies/log-probs/POS IDs
-//!   - `hmm_model.bin`  : BMES Hidden Markov Model with direct-indexed CJK BMP table
-//!   - `pos_model.bin`  : 64-tag × 4-state POS HMM in CSR format
-//!   - `idf_table.bin`  : Static Double-Array Trie + IDF weights for TF-IDF extraction
-//!   - `stop_words.bin` : Static Double-Array Trie of built-in Chinese & English stop words
+//! Compiles the embedded GSE/Jieba dictionaries in `data/` into zero-copy
+//! 8-byte-aligned binary tables in `OUT_DIR`:
+//! - `base_dict.bin` (v4):
+//!   - Tier 1: `first_char_table` (`[FirstCharEntry; 20992]`, 168 KB, L2 cache)
+//!   - Tier 2: `bigram_table` (`[BigramSlot; 524288]`, 4.19 MB, 34% load Fibonacci hash)
+//!     and `ext_table` (`[BigramExt; ~104k]`, 833 KB)
+//!   - Tier 3: `suffix34` (`[Suffix34; ~216k]`, 1.73 MB flat 3- & 4-char CJK words)
+//!   - Tier 4: `long_dat` (~7,100 5+ char & non-CJK words, inline f32 `log_prob`)
+//!   - Cold: `lookup_dat` + `WordMeta` (only touched by `find()`/`pos()`, never in hot cut)
+//! - `hmm_model.bin`: BMES Hidden Markov Model with direct-indexed CJK BMP table
+//! - `pos_model.bin`: 64-tag × 4-state POS HMM in CSR format
+//! - `idf_table.bin`: Static Double-Array Trie + IDF weights for TF-IDF extraction
+//! - `stop_words.bin`: Static Double-Array Trie of built-in Chinese & English stop words
+//! - `t2s.bin`: 2.6 KB L1 bitset + 42 KB direct-indexed Traditional -> Simplified BMP table
 
 use std::env;
 use std::fs::{self, File};
@@ -20,6 +27,8 @@ const MIN_FLOAT: f64 = -3.14e100;
 const CJK_BMP_START: u32 = 0x4E00;
 const CJK_BMP_END: u32 = 0x9FFF;
 const CJK_BMP_LEN: usize = (CJK_BMP_END - CJK_BMP_START + 1) as usize; // 20992
+const BIGRAM_CAP: usize = 524_288; // 2^19 (34% load, ~1.15 avg probes!)
+const BIGRAM_SHIFT: u32 = 32 - 19; // 13
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
@@ -33,6 +42,7 @@ fn main() {
         "posseg.txt.gz",
         "idf.txt.gz",
         "stop_words.txt",
+        "t2s.txt",
     ] {
         println!("cargo:rerun-if-changed={}", data_dir.join(f).display());
     }
@@ -54,10 +64,11 @@ fn main() {
         &data_dir.join("stop_words.txt"),
         &out_dir.join("stop_words.bin"),
     );
+    build_t2s_table(&data_dir.join("t2s.txt"), &out_dir.join("t2s.bin"));
 }
 
 /* ========================================================================== *
- * Static Double-Array Trie (Darts-style) builder & verifier
+ * Static Double-Array Trie (Darts-style, pure-leaf packed, arbitrary negative leaf)
  * ========================================================================== */
 
 #[derive(Clone, Copy)]
@@ -67,31 +78,35 @@ struct DatNode {
 }
 
 struct DatBuilder<'a> {
-    keys: &'a [(&'a [u8], u32)],
+    /// Sorted unique non-empty keys with strictly-negative leaf payloads.
+    keys: &'a [(&'a [u8], i32)],
     nodes: Vec<DatNode>,
     used: Vec<bool>,
     next_check_pos: usize,
 }
 
 impl<'a> DatBuilder<'a> {
-    fn build(keys: &'a [(&'a [u8], u32)]) -> Vec<DatNode> {
+    fn build_id_dat(keys: &'a [(&'a [u8], u32)]) -> Vec<DatNode> {
+        let neg: Vec<(&[u8], i32)> = keys.iter().map(|&(k, id)| (k, -(id as i32) - 1)).collect();
+        Self::build_raw(&neg)
+    }
+
+    fn build_raw(keys: &[(&[u8], i32)]) -> Vec<DatNode> {
         if keys.is_empty() {
             return vec![DatNode { base: 0, check: -2 }];
         }
         let init_cap = (keys.len() * 3).max(1024);
-        let mut b = Self {
+        let mut b = DatBuilder {
             keys,
             nodes: vec![DatNode { base: 0, check: -1 }; init_cap],
             used: vec![false; init_cap],
             next_check_pos: 1,
         };
-        // Reserve root node 0.
         b.nodes[0] = DatNode { base: 1, check: -2 };
         b.used[0] = true;
 
         b.insert(0, keys.len(), 0, 0);
 
-        // Trim trailing unused slots.
         let mut last_used = 0;
         for (i, &u) in b.used.iter().enumerate() {
             if u {
@@ -112,13 +127,13 @@ impl<'a> DatBuilder<'a> {
     }
 
     fn insert(&mut self, left: usize, right: usize, depth: usize, parent: usize) {
-        // Collect distinct child transitions: (label, sub_left, sub_right, leaf_val).
-        // label 0 = end-of-word marker; label (byte + 1) in 1..=256 = byte transition.
-        let mut children: Vec<(usize, usize, usize, Option<u32>)> = Vec::new();
+        let mut children: Vec<(usize, usize, usize, Option<i32>)> = Vec::new();
         let mut cur = left;
 
         if self.keys[cur].0.len() == depth {
-            children.push((0, cur, cur + 1, Some(self.keys[cur].1)));
+            let val = self.keys[cur].1;
+            debug_assert!(val < 0, "DAT leaf payload must be strictly negative");
+            children.push((0, cur, cur + 1, Some(val)));
             cur += 1;
         }
 
@@ -137,13 +152,11 @@ impl<'a> DatBuilder<'a> {
             return;
         }
 
-        // Pure-leaf fast packing: if this node has ONLY an end-of-word marker
-        // and no byte children, encode `-(val + 1)` directly in `nodes[parent].base`!
-        // Cuts DAT size nearly in half and eliminates leaf cache misses.
+        // Pure-leaf fast packing: store leaf payload directly in `nodes[parent].base`.
         if children.len() == 1 {
             if let Some(val) = children[0].3 {
                 if parent != 0 {
-                    self.nodes[parent].base = -(val as i32) - 1;
+                    self.nodes[parent].base = val;
                     return;
                 }
             }
@@ -185,18 +198,16 @@ impl<'a> DatBuilder<'a> {
             pos += 1;
         };
 
-        // Reserve all sibling slots before recursing.
         self.nodes[parent].base = begin as i32;
         for &(label, _, _, leaf_val) in &children {
             let slot = begin + label;
             self.used[slot] = true;
             self.nodes[slot].check = parent as i32;
             if let Some(val) = leaf_val {
-                self.nodes[slot].base = -(val as i32) - 1;
+                self.nodes[slot].base = val;
             }
         }
 
-        // Recurse into non-leaf children.
         for (label, sub_l, sub_r, leaf_val) in children {
             if leaf_val.is_none() {
                 self.insert(sub_l, sub_r, depth + 1, begin + label);
@@ -205,23 +216,33 @@ impl<'a> DatBuilder<'a> {
     }
 }
 
-fn verify_dat(nodes: &[DatNode], keys: &[(&[u8], u32)]) {
+fn dat_walk_state(nodes: &[DatNode], prefix: &[u8]) -> Option<usize> {
+    let mut state: usize = 0;
+    for &b in prefix {
+        let base = nodes[state].base;
+        if base < 0 {
+            return None;
+        }
+        let next = (base as usize) + (b as usize) + 1;
+        if next >= nodes.len() || nodes[next].check != state as i32 {
+            return None;
+        }
+        state = next;
+    }
+    Some(state)
+}
+
+fn verify_raw_dat(nodes: &[DatNode], keys: &[(&[u8], i32)]) {
     for &(key, expected) in keys {
-        let mut state: usize = 0;
-        for &b in key {
-            let base = nodes[state].base;
-            assert!(base >= 0, "unexpected negative base during verify");
-            let next = (base as usize) + (b as usize) + 1;
-            assert!(
-                next < nodes.len() && nodes[next].check == state as i32,
+        let state = dat_walk_state(nodes, key).unwrap_or_else(|| {
+            panic!(
                 "DAT verification failed for key {:?}",
                 String::from_utf8_lossy(key)
-            );
-            state = next;
-        }
+            )
+        });
         let base = nodes[state].base;
         let got = if base < 0 {
-            (-base - 1) as u32
+            base
         } else {
             let leaf = base as usize;
             assert!(
@@ -229,10 +250,15 @@ fn verify_dat(nodes: &[DatNode], keys: &[(&[u8], u32)]) {
                 "DAT leaf missing for key {:?}",
                 String::from_utf8_lossy(key)
             );
-            (-nodes[leaf].base - 1) as u32
+            nodes[leaf].base
         };
         assert_eq!(got, expected, "DAT value mismatch");
     }
+}
+
+fn verify_id_dat(nodes: &[DatNode], keys: &[(&[u8], u32)]) {
+    let raw: Vec<(&[u8], i32)> = keys.iter().map(|&(k, id)| (k, -(id as i32) - 1)).collect();
+    verify_raw_dat(nodes, &raw);
 }
 
 /* ========================================================================== *
@@ -281,8 +307,25 @@ fn open_gzip_reader(path: &Path) -> BufReader<Decoder<BufReader<File>>> {
     BufReader::new(dec)
 }
 
+#[inline]
+fn is_cjk_bmp(c: char) -> bool {
+    (CJK_BMP_START..=CJK_BMP_END).contains(&(c as u32))
+}
+
+#[inline]
+fn pack_bigram_key(c0: char, c1: char) -> u32 {
+    let i0 = (c0 as u32) - CJK_BMP_START;
+    let i1 = (c1 as u32) - CJK_BMP_START;
+    (i0 << 15) | i1
+}
+
+#[inline]
+fn bigram_hash(key: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B9) >> BIGRAM_SHIFT) as usize
+}
+
 /* ========================================================================== *
- * 1. Base Dictionary -> base_dict.bin
+ * 1. 3-Tier Hyper-Speed Base Dictionary -> base_dict.bin (v3)
  * ========================================================================== */
 
 fn build_base_dict(in_path: &Path, out_path: &Path) {
@@ -299,7 +342,6 @@ fn build_base_dict(in_path: &Path, out_path: &Path) {
             id
         }
     };
-    // Ensure "" (empty/unknown) is id 0, "x" is well-defined.
     intern_pos("");
 
     let mut word_map: FxHashMap<String, (u32, u16)> = FxHashMap::default();
@@ -327,22 +369,166 @@ fn build_base_dict(in_path: &Path, out_path: &Path) {
 
     let mut entries: Vec<(String, u32, u16)> =
         word_map.into_iter().map(|(w, (f, p))| (w, f, p)).collect();
-    // Sort lexicographically by UTF-8 bytes for Static DAT construction.
     entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
     let total_freq: f64 = entries.iter().map(|(_, f, _)| *f as f64).sum();
     let log_total: f64 = total_freq.ln();
 
-    let key_refs: Vec<(&[u8], u32)> = entries
+    // Compute per-word f32 log_prob (strictly negative for all freq > 0).
+    let log_probs: Vec<f32> = entries
+        .iter()
+        .map(|(_, freq, _)| {
+            if *freq == 0 {
+                f32::NEG_INFINITY
+            } else {
+                let lp = ((*freq as f64).ln() - log_total) as f32;
+                // Guard against pathological freq >= total_freq (impossible in real dict).
+                if lp >= 0.0 {
+                    -1e-6
+                } else {
+                    lp
+                }
+            }
+        })
+        .collect();
+
+    // Cold full lookup DAT (all 349k words -> word_id) for `find()` / `pos()` / `suggest_freq()`.
+    let lookup_keys: Vec<(&[u8], u32)> = entries
         .iter()
         .enumerate()
         .map(|(idx, (w, _, _))| (w.as_bytes(), idx as u32))
         .collect();
+    let lookup_dat = DatBuilder::build_id_dat(&lookup_keys);
+    verify_id_dat(&lookup_dat, &lookup_keys);
 
-    let dat = DatBuilder::build(&key_refs);
-    verify_dat(&dat, &key_refs);
+    // Tier 1: first_char_table ([FirstCharEntry; 20992], 168 KB)
+    // Tier 2: bigram_table ([BigramSlot; 524_288], 4.19 MB) + ext_table ([BigramExt; ~104k], 833 KB)
+    // Tier 3: suffix34 ([Suffix34; ~216k], 1.73 MB) — ALL 3-char & 4-char CJK words in flat cache lines!
+    // Tier 4: long_dat (~7,100 5+ char & non-CJK words, ~200 KB) — inline f32 log_prob!
+    let mut first_single_lp = vec![f32::NEG_INFINITY; CJK_BMP_LEN];
+    let mut first_flags = vec![0u32; CJK_BMP_LEN];
 
-    // Build POS blob + offsets.
+    type BigramEntry = (Option<f32>, Vec<(u32, f32)>, bool);
+    // Map packed bigram key -> (Option<bigram_lp>, Vec<(suffix34_key, lp)>, has_long)
+    let mut bigram_info: FxHashMap<u32, BigramEntry> = FxHashMap::default();
+    bigram_info.reserve(200_000);
+
+    let mut long_dat_entries: Vec<(&[u8], i32)> = Vec::with_capacity(10_000);
+
+    for (idx, (word, freq, _)) in entries.iter().enumerate() {
+        if *freq == 0 {
+            continue;
+        }
+        let lp = log_probs[idx];
+        let lp_bits = lp.to_bits() as i32;
+        assert!(lp_bits < 0, "log_prob must be strictly negative f32");
+
+        let mut chars = word.chars();
+        let c0 = chars.next().unwrap();
+        let c1_opt = chars.next();
+        let c2_opt = chars.next();
+        let c3_opt = chars.next();
+        let c4_opt = chars.next();
+
+        if is_cjk_bmp(c0) {
+            let idx0 = (c0 as u32 - CJK_BMP_START) as usize;
+            match (c1_opt, c2_opt, c3_opt, c4_opt) {
+                (None, _, _, _) => {
+                    first_single_lp[idx0] = lp;
+                }
+                (Some(c1), None, _, _) if is_cjk_bmp(c1) => {
+                    first_flags[idx0] |= 1;
+                    let key = pack_bigram_key(c0, c1);
+                    let e = bigram_info
+                        .entry(key)
+                        .or_insert_with(|| (None, Vec::new(), false));
+                    e.0 = Some(lp);
+                }
+                (Some(c1), Some(c2), None, _) if is_cjk_bmp(c1) && is_cjk_bmp(c2) => {
+                    // 3-char pure CJK BMP word -> flat suffix34!
+                    first_flags[idx0] |= 1;
+                    let key = pack_bigram_key(c0, c1);
+                    let s_key = (((c2 as u32) - CJK_BMP_START) << 15) | 0x7FFF;
+                    let e = bigram_info
+                        .entry(key)
+                        .or_insert_with(|| (None, Vec::new(), false));
+                    e.1.push((s_key, lp));
+                }
+                (Some(c1), Some(c2), Some(c3), None)
+                    if is_cjk_bmp(c1) && is_cjk_bmp(c2) && is_cjk_bmp(c3) =>
+                {
+                    // 4-char pure CJK BMP word -> flat suffix34!
+                    first_flags[idx0] |= 1;
+                    let key = pack_bigram_key(c0, c1);
+                    let s_key =
+                        (((c2 as u32) - CJK_BMP_START) << 15) | ((c3 as u32) - CJK_BMP_START);
+                    let e = bigram_info
+                        .entry(key)
+                        .or_insert_with(|| (None, Vec::new(), false));
+                    e.1.push((s_key, lp));
+                }
+                (Some(c1), Some(_), _, _) if is_cjk_bmp(c1) => {
+                    // 5+ char CJK word (or 3/4 char with non-BMP tail) -> long_dat!
+                    first_flags[idx0] |= 1;
+                    let key = pack_bigram_key(c0, c1);
+                    let e = bigram_info
+                        .entry(key)
+                        .or_insert_with(|| (None, Vec::new(), false));
+                    e.2 = true;
+                    long_dat_entries.push((word.as_bytes(), lp_bits));
+                }
+                _ => {
+                    // CJK char 0 followed by non-CJK char -> flag fallback + long_dat!
+                    first_flags[idx0] |= 2;
+                    long_dat_entries.push((word.as_bytes(), lp_bits));
+                }
+            }
+        } else {
+            long_dat_entries.push((word.as_bytes(), lp_bits));
+        }
+    }
+
+    let long_dat = DatBuilder::build_raw(&long_dat_entries);
+    verify_raw_dat(&long_dat, &long_dat_entries);
+
+    // Populate Tier 2 Fibonacci hash table + ext_table + flat suffix34 array.
+    let mut bigram_keys = vec![u32::MAX; BIGRAM_CAP];
+    let mut bigram_vals = vec![0i32; BIGRAM_CAP];
+    let mut ext_table: Vec<(f32, u32)> = Vec::with_capacity(110_000);
+    let mut suffix34: Vec<(u32, f32)> = Vec::with_capacity(225_000);
+
+    let mut bigram_sorted: Vec<(u32, BigramEntry)> = bigram_info.into_iter().collect();
+    bigram_sorted.sort_unstable_by_key(|(k, _)| *k);
+
+    let mask = BIGRAM_CAP - 1;
+    for (key, (lp_opt, mut sufs, has_long)) in bigram_sorted {
+        let val: i32 = if sufs.is_empty() && !has_long {
+            let lp = lp_opt.expect("non-ext bigram must have log_prob");
+            let bits = lp.to_bits() as i32;
+            assert!(bits < 0);
+            bits
+        } else {
+            sufs.sort_unstable_by_key(|&(sk, _)| sk);
+            let start = suffix34.len() as u32;
+            let count = sufs.len() as u32;
+            assert!(start < (1 << 20), "suffix34 start overflow: {}", start);
+            assert!(count < (1 << 11), "suffix34 count overflow: {}", count);
+            suffix34.extend_from_slice(&sufs);
+            let meta = start | (count << 20) | (if has_long { 1u32 << 31 } else { 0 });
+            let ext_idx = ext_table.len() as i32;
+            ext_table.push((lp_opt.unwrap_or(f32::NEG_INFINITY), meta));
+            ext_idx
+        };
+
+        let mut slot = bigram_hash(key) & mask;
+        while bigram_keys[slot] != u32::MAX {
+            slot = (slot + 1) & mask;
+        }
+        bigram_keys[slot] = key;
+        bigram_vals[slot] = val;
+    }
+
+    // Build POS string blob + offsets.
     let mut pos_offsets: Vec<u32> = Vec::with_capacity(pos_list.len() + 1);
     let mut pos_blob: Vec<u8> = Vec::new();
     for p in &pos_list {
@@ -355,15 +541,52 @@ fn build_base_dict(in_path: &Path, out_path: &Path) {
     let mut w = BufWriter::new(f);
     let mut written = 0usize;
 
+    // Header (64 bytes, 8-byte aligned)
     write_bytes(&mut w, &mut written, b"GSED");
-    write_u32(&mut w, &mut written, 2);
-    write_u32(&mut w, &mut written, dat.len() as u32);
+    write_u32(&mut w, &mut written, 4);
+    write_u32(&mut w, &mut written, long_dat.len() as u32);
+    write_u32(&mut w, &mut written, lookup_dat.len() as u32);
     write_u32(&mut w, &mut written, entries.len() as u32);
-    write_f64(&mut w, &mut written, total_freq);
-    write_f64(&mut w, &mut written, log_total);
+    write_u32(&mut w, &mut written, BIGRAM_CAP as u32);
+    write_u32(&mut w, &mut written, ext_table.len() as u32);
+    write_u32(&mut w, &mut written, suffix34.len() as u32);
     write_u32(&mut w, &mut written, pos_list.len() as u32);
     write_u32(&mut w, &mut written, pos_blob.len() as u32);
+    write_f64(&mut w, &mut written, total_freq);
+    write_f64(&mut w, &mut written, log_total);
+    pad_to(&mut w, &mut written, 8);
 
+    // Hot Tier 1: first_char_table (168 KB)
+    for i in 0..CJK_BMP_LEN {
+        write_f32(&mut w, &mut written, first_single_lp[i]);
+        write_u32(&mut w, &mut written, first_flags[i]);
+    }
+
+    // Hot Tier 2: bigram_table (4.19 MB)
+    for i in 0..BIGRAM_CAP {
+        write_u32(&mut w, &mut written, bigram_keys[i]);
+        write_i32(&mut w, &mut written, bigram_vals[i]);
+    }
+
+    // Hot Tier 2b: ext_table (~833 KB)
+    for &(lp, meta) in &ext_table {
+        write_f32(&mut w, &mut written, lp);
+        write_u32(&mut w, &mut written, meta);
+    }
+
+    // Hot Tier 3: flat suffix34 array (~1.73 MB — zero pointer chasing for ALL 3 & 4 char words!)
+    for &(sk, lp) in &suffix34 {
+        write_u32(&mut w, &mut written, sk);
+        write_f32(&mut w, &mut written, lp);
+    }
+
+    // Hot Tier 4: tiny long_dat (~200 KB — only 5+ char & non-CJK words!)
+    for node in &long_dat {
+        write_i32(&mut w, &mut written, node.base);
+        write_i32(&mut w, &mut written, node.check);
+    }
+
+    // ---- Cold region below (never touched by Cut/CutSearch/to_tsvector/BM25!) ----
     for off in &pos_offsets {
         write_u32(&mut w, &mut written, *off);
     }
@@ -371,23 +594,16 @@ fn build_base_dict(in_path: &Path, out_path: &Path) {
     write_bytes(&mut w, &mut written, &pos_blob);
     pad_to(&mut w, &mut written, 8);
 
-    for node in &dat {
+    for node in &lookup_dat {
         write_i32(&mut w, &mut written, node.base);
         write_i32(&mut w, &mut written, node.check);
     }
 
-    // Hot dense array: log_probs (4 bytes per word -> ~1.4 MB, fits in L2/L3 cache!)
-    for (_, freq, _) in &entries {
-        let log_prob = if *freq == 0 {
-            f32::NEG_INFINITY
-        } else {
-            ((*freq as f64).ln() - log_total) as f32
-        };
-        write_f32(&mut w, &mut written, log_prob);
+    for &lp in &log_probs {
+        write_f32(&mut w, &mut written, lp);
     }
     pad_to(&mut w, &mut written, 8);
 
-    // Cold metadata array: (freq: u32, pos_id: u16, _pad: u16) = 8 bytes per word.
     for (_, freq, pos_id) in &entries {
         write_u32(&mut w, &mut written, *freq);
         write_u16(&mut w, &mut written, *pos_id);
@@ -417,13 +633,11 @@ fn build_hmm_model(in_path: &Path, out_path: &Path) {
         non_comment_lines.len()
     );
 
-    // Line 0: prob_start (4 floats: B, E, M, S)
     let mut prob_start = [MIN_FLOAT; 4];
     for (i, tok) in non_comment_lines[0].split_whitespace().enumerate().take(4) {
         prob_start[i] = tok.parse::<f64>().expect("parse prob_start");
     }
 
-    // Lines 1..=4: prob_trans 4x4
     let mut prob_trans = [[MIN_FLOAT; 4]; 4];
     for r in 0..4 {
         for (c, tok) in non_comment_lines[1 + r]
@@ -435,7 +649,6 @@ fn build_hmm_model(in_path: &Path, out_path: &Path) {
         }
     }
 
-    // Lines 5..=8: prob_emit for B, E, M, S
     let mut emit_bmp = vec![[MIN_FLOAT; 4]; CJK_BMP_LEN];
     let mut extra_map: FxHashMap<u32, [f64; 4]> = FxHashMap::default();
 
@@ -512,7 +725,6 @@ fn build_pos_model(in_path: &Path, out_path: &Path) {
     let mut tags: Vec<String> = Vec::new();
     let mut start_probs = [MIN_FLOAT; 256];
     let mut trans_lists: Vec<Vec<(u8, f64)>> = vec![Vec::new(); 256];
-    // Per-char emission map: char_u32 -> map[state_u8 -> f64]
     let mut char_emits: FxHashMap<u32, FxHashMap<u8, f64>> = FxHashMap::default();
     let mut char_allowed: FxHashMap<u32, Vec<u8>> = FxHashMap::default();
 
@@ -607,7 +819,6 @@ fn build_pos_model(in_path: &Path, out_path: &Path) {
         }
     }
 
-    // Flatten trans_lists to CSR (sorted by target state).
     let mut trans_offsets: Vec<u32> = Vec::with_capacity(257);
     let mut trans_targets: Vec<u8> = Vec::new();
     let mut trans_probs: Vec<f64> = Vec::new();
@@ -621,7 +832,6 @@ fn build_pos_model(in_path: &Path, out_path: &Path) {
     }
     trans_offsets.push(trans_targets.len() as u32);
 
-    // Flatten per-char (state, emit_prob) CSR: BMP direct + sorted extras.
     let mut bmp_emit_offsets: Vec<u32> = Vec::with_capacity(CJK_BMP_LEN + 1);
     let mut emit_states: Vec<u8> = Vec::new();
     let mut emit_probs: Vec<f64> = Vec::new();
@@ -660,7 +870,6 @@ fn build_pos_model(in_path: &Path, out_path: &Path) {
     }
     extra_emit_offsets.push(emit_states.len() as u32);
 
-    // Tag string blob.
     let mut tag_offsets: Vec<u32> = Vec::with_capacity(tags.len() + 1);
     let mut tag_blob: Vec<u8> = Vec::new();
     for t in &tags {
@@ -761,8 +970,8 @@ fn build_idf_table(in_path: &Path, out_path: &Path) {
         .map(|(idx, (w, _))| (w.as_bytes(), idx as u32))
         .collect();
 
-    let dat = DatBuilder::build(&key_refs);
-    verify_dat(&dat, &key_refs);
+    let dat = DatBuilder::build_id_dat(&key_refs);
+    verify_id_dat(&dat, &key_refs);
 
     let f = File::create(out_path).expect("create idf_table.bin");
     let mut w = BufWriter::new(f);
@@ -809,8 +1018,8 @@ fn build_stop_words(in_path: &Path, out_path: &Path) {
         .map(|(idx, w)| (w.as_bytes(), idx as u32))
         .collect();
 
-    let dat = DatBuilder::build(&key_refs);
-    verify_dat(&dat, &key_refs);
+    let dat = DatBuilder::build_id_dat(&key_refs);
+    verify_id_dat(&dat, &key_refs);
 
     let f = File::create(out_path).expect("create stop_words.bin");
     let mut w = BufWriter::new(f);
@@ -828,4 +1037,56 @@ fn build_stop_words(in_path: &Path, out_path: &Path) {
     w.flush().unwrap();
 
     let _ = fs::metadata(out_path).unwrap();
+}
+
+/* ========================================================================== *
+ * 6. Traditional -> Simplified BMP table -> t2s.bin (42 KB direct table)
+ * ========================================================================== */
+
+fn build_t2s_table(in_path: &Path, out_path: &Path) {
+    let mut content = String::new();
+    File::open(in_path)
+        .expect("open t2s.txt")
+        .read_to_string(&mut content)
+        .expect("read t2s.txt");
+
+    let mut table = vec![0u16; CJK_BMP_LEN];
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(trad_s), Some(simp_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if trad_s.chars().count() != 1 || simp_s.chars().count() != 1 {
+            continue;
+        }
+        let tc = trad_s.chars().next().unwrap();
+        let sc = simp_s.chars().next().unwrap();
+        if tc != sc && is_cjk_bmp(tc) && is_cjk_bmp(sc) {
+            table[(tc as u32 - CJK_BMP_START) as usize] = sc as u16;
+        }
+    }
+
+    let f = File::create(out_path).expect("create t2s.bin");
+    let mut w = BufWriter::new(f);
+    let mut written = 0usize;
+    write_bytes(&mut w, &mut written, b"GSET");
+    write_u32(&mut w, &mut written, CJK_BMP_LEN as u32);
+    // 2.6 KB L1-resident bitset (328 * u64 = 20,992 bits) for ultra-fast `has_traditional`!
+    let mut bitset = vec![0u64; CJK_BMP_LEN.div_ceil(64)];
+    for (i, &mapped) in table.iter().enumerate() {
+        if mapped != 0 {
+            bitset[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    for &word in &bitset {
+        write_bytes(&mut w, &mut written, &word.to_le_bytes());
+    }
+    for &mapped in &table {
+        write_u16(&mut w, &mut written, mapped);
+    }
+    w.flush().unwrap();
 }

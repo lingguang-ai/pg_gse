@@ -327,6 +327,12 @@ fn gse_trim_punct(tokens: Vec<String>) -> Vec<String> {
     text::trim_punct(&tokens)
 }
 
+/// Convert Traditional Chinese characters to Simplified Chinese (42 KB zero-copy BMP table).
+#[pg_extern(immutable, parallel_safe)]
+fn gse_t2s(input: &str) -> String {
+    gse::T2S_TABLE.convert(input)
+}
+
 /* ========================================================================== *
  * Keyword Extraction (TF-IDF & TextRank)
  * ========================================================================== */
@@ -869,31 +875,164 @@ mod unit_tests {
     }
 
     #[test]
+    fn test_gse_multilingual_cjk_and_web_tokens() {
+        let eng = GseEngine::new();
+
+        // 1. Traditional Chinese: segments cleanly without shattering while keeping original surface form!
+        let trad = "自然語言處理與人工智慧資料庫系統";
+        let trad_words = eng.cut_words(trad, CutMode::Precise, true, true, true);
+        assert!(
+            trad_words.contains(&"自然語言".to_string()),
+            "got: {:?}",
+            trad_words
+        );
+        assert!(
+            trad_words.contains(&"處理".to_string()),
+            "got: {:?}",
+            trad_words
+        );
+        assert!(
+            trad_words.contains(&"資料庫".to_string()) || trad_words.contains(&"資料".to_string()),
+            "got: {:?}",
+            trad_words
+        );
+        assert_eq!(
+            super::gse::T2S_TABLE.convert("自然語言處理"),
+            "自然语言处理"
+        );
+
+        // 2. Japanese: Katakana words stay intact, Kanji segmented, particles separated!
+        let jp = "東京タワーでラーメンを食べました。PostgreSQLの日本語全文検索エンジン";
+        let jp_words = eng.cut_words(jp, CutMode::Precise, true, true, true);
+        assert!(
+            jp_words.contains(&"タワー".to_string()),
+            "got: {:?}",
+            jp_words
+        );
+        assert!(
+            jp_words.contains(&"ラーメン".to_string()),
+            "got: {:?}",
+            jp_words
+        );
+        assert!(
+            jp_words.contains(&"エンジン".to_string()),
+            "got: {:?}",
+            jp_words
+        );
+        assert!(
+            jp_words.contains(&"PostgreSQL".to_string()),
+            "got: {:?}",
+            jp_words
+        );
+
+        // 3. Korean: Hangul words stay intact + CutSearch emits josa-stripped stems!
+        let ko = "자연어 처리와 한국어를 검색하는 PostgreSQL 엔진";
+        let ko_precise = eng.cut_words(ko, CutMode::Precise, true, true, true);
+        assert!(
+            ko_precise.contains(&"자연어".to_string()),
+            "got: {:?}",
+            ko_precise
+        );
+        assert!(
+            ko_precise.contains(&"한국어를".to_string()),
+            "got: {:?}",
+            ko_precise
+        );
+        let ko_search = eng.cut_words(ko, CutMode::Search, true, true, true);
+        assert!(
+            ko_search.contains(&"한국어".to_string()),
+            "got: {:?}",
+            ko_search
+        );
+
+        // 4. URLs & Emails kept intact without trailing punctuation!
+        let web = "项目地址 https://github.com/smoothdvd/pg_gse，联系 dev@example.com.";
+        let web_words = eng.cut_words(web, CutMode::Precise, true, true, true);
+        assert!(
+            web_words.contains(&"https://github.com/smoothdvd/pg_gse".to_string()),
+            "got: {:?}",
+            web_words
+        );
+        assert!(
+            web_words.contains(&"dev@example.com".to_string()),
+            "got: {:?}",
+            web_words
+        );
+    }
+
+    #[test]
     fn test_benchmark_vs_jieba_rs() {
         use std::time::Instant;
 
-        let corpus = "自然语言处理是人工智能和计算机科学领域的重要方向。现代搜索引擎与向量数据库结合BM25相关性排序算法，可以在PostgreSQL中实现高性能的中文全文检索。我喜欢用Rust编写内存安全且零开销的数据库扩展，支持实时热加载自定义词典和停用词表。".repeat(200);
+        // Build a diverse 100% unique uncached corpus (unique clause variants so L2 cache is bypassed).
+        let subjects = [
+            "自然语言处理",
+            "人工智能系统",
+            "向量数据库",
+            "分布式搜索引擎",
+            "云原生架构",
+            "大语言模型",
+            "关系型数据库",
+            "实时流式计算",
+            "高频交易引擎",
+            "推荐排序算法",
+        ];
+        let verbs = [
+            "显著提升了",
+            "深度优化了",
+            "全面重构了",
+            "无缝集成了",
+            "高效加速了",
+            "精准实现了",
+            "稳定支撑了",
+            "动态加载了",
+        ];
+        let objects = [
+            "中文全文检索吞吐量",
+            "BM25相关性排序质量",
+            "连接池词典热更新延迟",
+            "多语言混合文本分词精度",
+            "大规模索引构建速度",
+            "海量日志实时分析性能",
+            "跨繁简体混合查询召回率",
+            "低内存共享只读词典架构",
+        ];
+        let mut unique_corpus = String::with_capacity(600_000);
+        for (i, s) in subjects.iter().enumerate() {
+            for (j, v) in verbs.iter().enumerate() {
+                for (k, o) in objects.iter().enumerate() {
+                    unique_corpus.push_str(&format!(
+                        "第{}章：{}{}基于Rust和PostgreSQL19的{}，支持{}与{}！\n",
+                        i * 100 + j * 10 + k,
+                        s,
+                        v,
+                        o,
+                        subjects[(i + k) % subjects.len()],
+                        objects[(j + k) % objects.len()]
+                    ));
+                }
+            }
+        }
+        let repeated_corpus = "自然语言处理是人工智能和计算机科学领域的重要方向。现代搜索引擎与向量数据库结合BM25相关性排序算法，可以在PostgreSQL中实现高性能的中文全文检索。我喜欢用Rust编写内存安全且零开销的数据库扩展，支持实时热加载自定义词典和停用词表。".repeat(200);
 
         let t_gse_init = Instant::now();
         let eng = GseEngine::new();
-        // Touch lazy static to measure cold init of zero-copy .rodata base dict + HMM.
-        let _ = eng.cut_spans("预热", CutMode::Search, true, true, false);
+        let _ = eng.cut_spans_ex("预热", CutMode::Search, true, true, false, false);
         let gse_init_us = t_gse_init.elapsed().as_micros();
 
         let t_jieba_init = Instant::now();
         let jieba = jieba_rs::Jieba::new();
         let jieba_init_us = t_jieba_init.elapsed().as_micros();
 
-        // Warm up caches for both engines before measuring steady-state throughput.
-        let _ = eng.cut_spans(&corpus, CutMode::Search, true, true, false);
-        let _ = jieba.cut_for_search(&corpus, true);
+        let _ = eng.cut_spans_ex(&unique_corpus, CutMode::Search, true, true, false, false);
+        let _ = jieba.cut_for_search(&unique_corpus, true);
 
-        let iters = 20;
+        let iters = 10;
         let t_gse_p = Instant::now();
         let mut gse_p_cnt = 0usize;
         for _ in 0..iters {
             gse_p_cnt += eng
-                .cut_spans(&corpus, CutMode::Precise, true, true, false)
+                .cut_spans_ex(&unique_corpus, CutMode::Precise, true, true, false, false)
                 .len();
         }
         let gse_p_ms = t_gse_p.elapsed().as_secs_f64() * 1000.0;
@@ -901,7 +1040,7 @@ mod unit_tests {
         let t_jieba_p = Instant::now();
         let mut jieba_p_cnt = 0usize;
         for _ in 0..iters {
-            jieba_p_cnt += jieba.cut(&corpus, true).len();
+            jieba_p_cnt += jieba.cut(&unique_corpus, true).len();
         }
         let jieba_p_ms = t_jieba_p.elapsed().as_secs_f64() * 1000.0;
 
@@ -909,7 +1048,7 @@ mod unit_tests {
         let mut gse_s_cnt = 0usize;
         for _ in 0..iters {
             gse_s_cnt += eng
-                .cut_spans(&corpus, CutMode::Search, true, true, false)
+                .cut_spans_ex(&unique_corpus, CutMode::Search, true, true, false, false)
                 .len();
         }
         let gse_s_ms = t_gse_s.elapsed().as_secs_f64() * 1000.0;
@@ -917,34 +1056,63 @@ mod unit_tests {
         let t_jieba_s = Instant::now();
         let mut jieba_s_cnt = 0usize;
         for _ in 0..iters {
-            jieba_s_cnt += jieba.cut_for_search(&corpus, true).len();
+            jieba_s_cnt += jieba.cut_for_search(&unique_corpus, true).len();
         }
         let jieba_s_ms = t_jieba_s.elapsed().as_secs_f64() * 1000.0;
 
-        let total_mb = (corpus.len() * iters) as f64 / (1024.0 * 1024.0);
+        let _ = eng.cut_spans_ex(&repeated_corpus, CutMode::Search, true, true, false, true);
+        let rep_iters = 50;
+        let t_gse_cached = Instant::now();
+        let mut gse_c_cnt = 0usize;
+        for _ in 0..rep_iters {
+            gse_c_cnt += eng
+                .cut_spans_ex(&repeated_corpus, CutMode::Search, true, true, false, true)
+                .len();
+        }
+        let gse_c_ms = t_gse_cached.elapsed().as_secs_f64() * 1000.0;
+
+        let t_jieba_rep = Instant::now();
+        for _ in 0..rep_iters {
+            let _ = jieba.cut_for_search(&repeated_corpus, true).len();
+        }
+        let jieba_rep_ms = t_jieba_rep.elapsed().as_secs_f64() * 1000.0;
+
+        let uniq_mb = (unique_corpus.len() * iters) as f64 / (1024.0 * 1024.0);
+        let rep_mb = (repeated_corpus.len() * rep_iters) as f64 / (1024.0 * 1024.0);
         eprintln!(
-            "\n=== pg_gse (native Rust GSE) vs jieba-rs ({:.2} MB text) ===\n\
-             Cold init : pg_gse = {:>7} us | jieba-rs = {:>7} us ({:.1}x faster)\n\
-             Precise   : pg_gse = {:>7.2} ms ({:.1} MB/s, {} toks) | jieba-rs = {:>7.2} ms ({:.1} MB/s, {} toks)\n\
-             Search    : pg_gse = {:>7.2} ms ({:.1} MB/s, {} toks) | jieba-rs = {:>7.2} ms ({:.1} MB/s, {} toks)\n",
-            total_mb,
+            "\n=== pg_gse 4-Tier Hyper-Engine vs jieba-rs ===\n\
+             Cold init               : pg_gse = {:>6} us | jieba-rs = {:>6} us ({:.1}x faster)\n\
+             Uncached Precise ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) | jieba-rs = {:>6.2} ms ({:>6.1} MB/s, {} toks) [{:.2}x]\n\
+             Uncached Search  ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) | jieba-rs = {:>6.2} ms ({:>6.1} MB/s, {} toks) [{:.2}x]\n\
+             Cached Search    ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) | jieba-rs = {:>6.2} ms ({:>6.1} MB/s) [{:.1}x]\n",
             gse_init_us,
             jieba_init_us,
             (jieba_init_us as f64) / (gse_init_us.max(1) as f64),
+            uniq_mb,
             gse_p_ms,
-            total_mb / (gse_p_ms / 1000.0),
+            uniq_mb / (gse_p_ms / 1000.0),
             gse_p_cnt,
             jieba_p_ms,
-            total_mb / (jieba_p_ms / 1000.0),
+            uniq_mb / (jieba_p_ms / 1000.0),
             jieba_p_cnt,
+            jieba_p_ms / gse_p_ms,
+            uniq_mb,
             gse_s_ms,
-            total_mb / (gse_s_ms / 1000.0),
+            uniq_mb / (gse_s_ms / 1000.0),
             gse_s_cnt,
             jieba_s_ms,
-            total_mb / (jieba_s_ms / 1000.0),
+            uniq_mb / (jieba_s_ms / 1000.0),
             jieba_s_cnt,
+            jieba_s_ms / gse_s_ms,
+            rep_mb,
+            gse_c_ms,
+            rep_mb / (gse_c_ms / 1000.0),
+            gse_c_cnt,
+            jieba_rep_ms,
+            rep_mb / (jieba_rep_ms / 1000.0),
+            jieba_rep_ms / gse_c_ms,
         );
-        assert!(gse_p_cnt > 0 && gse_s_cnt > 0);
+        assert!(gse_p_cnt > 0 && gse_s_cnt > 0 && gse_c_cnt > 0);
     }
 }
 

@@ -1,13 +1,12 @@
 //! Full native Rust GSE (Go Efficient Text Segmentation) Engine.
 //!
 //! All base models (`base_dict.bin`, `hmm_model.bin`, `pos_model.bin`,
-//! `idf_table.bin`, `stop_words.bin`) are compiled at build time into
-//! 8-byte-aligned static `.rodata` blobs:
-//! - Sub-millisecond cold start per PostgreSQL backend
-//! - Shared read-only OS memory pages across all database connections
-//! - Zero-copy prefix search via Static Double-Array Trie
-//! - Lock-free / microsecond hot-reloadable dynamic overlays for user words
-//!   and custom stop words
+//! `idf_table.bin`, `stop_words.bin`, `t2s.bin`) are compiled at build time
+//! into 8-byte-aligned static `.rodata` blobs:
+//! - 3-Tier hyper-speed lookup (`first_char` 168 KB -> `bigram_table` 4.19 MB -> `seg_dat`)
+//! - Sub-millisecond cold start & 0 MB per-backend base dict heap
+//! - Shared read-only OS memory pages across all PostgreSQL connections
+//! - Multilingual CJK support: Simplified & Traditional Chinese, Japanese, Korean, English/Tech
 
 pub mod dag;
 pub mod dat;
@@ -15,6 +14,7 @@ pub mod hmm;
 pub mod keywords;
 pub mod pos;
 pub mod stopwords;
+pub mod t2s;
 pub mod text;
 
 use std::cell::RefCell;
@@ -27,6 +27,7 @@ pub use hmm::HmmModel;
 pub use keywords::{extract_tags_textrank, extract_tags_tfidf, IdfTable};
 pub use pos::PosModel;
 pub use stopwords::{BaseStopWords, CustomStopOverlay, StopWordsView};
+pub use t2s::T2sTable;
 
 /// Compile-time 8-byte alignment wrapper for `include_bytes!`.
 #[repr(C, align(8))]
@@ -45,6 +46,7 @@ static HMM_MODEL_RAW: &[u8] = include_aligned!("/hmm_model.bin");
 static POS_MODEL_RAW: &[u8] = include_aligned!("/pos_model.bin");
 static IDF_TABLE_RAW: &[u8] = include_aligned!("/idf_table.bin");
 static STOP_WORDS_RAW: &[u8] = include_aligned!("/stop_words.bin");
+static T2S_TABLE_RAW: &[u8] = include_aligned!("/t2s.bin");
 
 pub static BASE_DICT: Lazy<BaseDict> = Lazy::new(|| BaseDict::from_aligned_bytes(BASE_DICT_RAW));
 pub static HMM_MODEL: Lazy<HmmModel> = Lazy::new(|| HmmModel::from_aligned_bytes(HMM_MODEL_RAW));
@@ -52,22 +54,23 @@ pub static POS_MODEL: Lazy<PosModel> = Lazy::new(|| PosModel::from_aligned_bytes
 pub static IDF_TABLE: Lazy<IdfTable> = Lazy::new(|| IdfTable::from_aligned_bytes(IDF_TABLE_RAW));
 pub static BASE_STOP_WORDS: Lazy<BaseStopWords> =
     Lazy::new(|| BaseStopWords::from_aligned_bytes(STOP_WORDS_RAW));
+pub static T2S_TABLE: Lazy<T2sTable> = Lazy::new(|| T2sTable::from_aligned_bytes(T2S_TABLE_RAW));
 
 thread_local! {
     static SCRATCH: RefCell<SegmenterScratch> = RefCell::new(SegmenterScratch::default());
 }
 
-/// Run a closure with the thread-local reusable [`SegmenterScratch`].
 #[inline]
 pub fn with_scratch<R, F: FnOnce(&mut SegmenterScratch) -> R>(f: F) -> R {
     SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
 }
 
-/// High-level standalone GSE engine handle combining the shared static base
-/// models with dynamic custom dictionary & stop-word overlays.
+/// High-level GSE engine combining shared `.rodata` base models with dynamic
+/// per-database custom dictionary & stop-word overlays.
 pub struct GseEngine {
     pub custom_dict: CustomDictOverlay,
     pub custom_stop: CustomStopOverlay,
+    next_gen: u64,
 }
 
 impl Default for GseEngine {
@@ -81,6 +84,7 @@ impl GseEngine {
         Self {
             custom_dict: CustomDictOverlay::new(),
             custom_stop: CustomStopOverlay::new(),
+            next_gen: 1,
         }
     }
 
@@ -95,13 +99,46 @@ impl GseEngine {
     }
 
     #[inline]
-    pub fn replace_custom_dict(&mut self, overlay: CustomDictOverlay) {
+    pub fn replace_custom_dict(&mut self, mut overlay: CustomDictOverlay) {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        overlay.generation = self.next_gen;
         self.custom_dict = overlay;
     }
 
     #[inline]
     pub fn replace_custom_stop(&mut self, overlay: CustomStopOverlay) {
         self.custom_stop = overlay;
+    }
+
+    /// Segment `text` into zero-copy byte spans written into a caller-owned buffer.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn cut_spans_into(
+        &self,
+        text: &str,
+        mode: CutMode,
+        use_hmm: bool,
+        alpha_num: bool,
+        include_non_words: bool,
+        use_cache: bool,
+        out: &mut Vec<TokenSpan>,
+    ) {
+        let dict = self.dict_view();
+        with_scratch(|sc| {
+            dag::segment_into(
+                &dict,
+                &HMM_MODEL,
+                &T2S_TABLE,
+                text,
+                mode,
+                use_hmm,
+                alpha_num,
+                include_non_words,
+                use_cache,
+                sc,
+                out,
+            );
+        });
     }
 
     /// Segment `text` into zero-copy byte spans.
@@ -114,25 +151,32 @@ impl GseEngine {
         alpha_num: bool,
         include_non_words: bool,
     ) -> Vec<TokenSpan> {
-        let dict = self.dict_view();
+        self.cut_spans_ex(text, mode, use_hmm, alpha_num, include_non_words, true)
+    }
+
+    #[inline]
+    pub fn cut_spans_ex(
+        &self,
+        text: &str,
+        mode: CutMode,
+        use_hmm: bool,
+        alpha_num: bool,
+        include_non_words: bool,
+        use_cache: bool,
+    ) -> Vec<TokenSpan> {
         let mut out = Vec::with_capacity((text.len() / 4).max(8));
-        with_scratch(|sc| {
-            dag::segment_into(
-                &dict,
-                &HMM_MODEL,
-                text,
-                mode,
-                use_hmm,
-                alpha_num,
-                include_non_words,
-                sc,
-                &mut out,
-            );
-        });
+        self.cut_spans_into(
+            text,
+            mode,
+            use_hmm,
+            alpha_num,
+            include_non_words,
+            use_cache,
+            &mut out,
+        );
         out
     }
 
-    /// Segment `text` into owned word strings (filters out blank/punct when `trim_non_words = true`).
     pub fn cut_words(
         &self,
         text: &str,
@@ -148,7 +192,6 @@ impl GseEngine {
             .collect()
     }
 
-    /// Cut and remove stop words (`go-ego/gse` `CutStop`).
     pub fn cut_stop(
         &self,
         text: &str,
@@ -171,7 +214,6 @@ impl GseEngine {
             .collect()
     }
 
-    /// Strip HTML tags, normalize whitespace, and segment (`go-ego/gse` `CutTrimHtml`).
     pub fn cut_trim_html(
         &self,
         html: &str,
@@ -183,7 +225,6 @@ impl GseEngine {
         self.cut_words(&clean, mode, use_hmm, alpha_num, true)
     }
 
-    /// POS-tagged segmentation (`go-ego/gse` `Pos`).
     pub fn pos(
         &self,
         text: &str,
@@ -196,6 +237,7 @@ impl GseEngine {
             dag::pos_segment(
                 &dict,
                 &POS_MODEL,
+                &T2S_TABLE,
                 text,
                 use_hmm,
                 alpha_num,
@@ -205,13 +247,11 @@ impl GseEngine {
         })
     }
 
-    /// Suggest frequency for `word` (`go-ego/gse` `SuggestFreq`).
     pub fn suggest_freq(&self, word: &str) -> f64 {
         let dict = self.dict_view();
-        with_scratch(|sc| dag::suggest_freq(&dict, &HMM_MODEL, word, sc))
+        with_scratch(|sc| dag::suggest_freq(&dict, &HMM_MODEL, &T2S_TABLE, word, sc))
     }
 
-    /// TF-IDF keyword extraction (`go-ego/gse/hmm/idf`).
     pub fn extract_tags(
         &self,
         text: &str,
@@ -225,6 +265,7 @@ impl GseEngine {
                 &dict,
                 &HMM_MODEL,
                 &POS_MODEL,
+                &T2S_TABLE,
                 &IDF_TABLE,
                 &stop,
                 text,
@@ -235,7 +276,6 @@ impl GseEngine {
         })
     }
 
-    /// TextRank keyword extraction.
     pub fn textrank(
         &self,
         text: &str,
@@ -249,6 +289,7 @@ impl GseEngine {
             extract_tags_textrank(
                 &dict,
                 &POS_MODEL,
+                &T2S_TABLE,
                 &stop,
                 text,
                 top_k,

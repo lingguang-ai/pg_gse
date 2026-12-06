@@ -70,6 +70,13 @@ pub static GUC_POS_FILTER: GucSetting<Option<CString>> =
 /// all backends in real time without reconnecting the connection pool.
 pub static GUC_AUTO_SYNC: GucSetting<bool> = GucSetting::<bool>::new(true);
 
+/// Convert Traditional Chinese characters to Simplified Chinese before emitting
+/// tokens in the text-search parser (enables cross-script Simplified <-> Traditional BM25 search).
+pub static GUC_T2S: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// Enable the 4,096-slot L2 direct-mapped hot clause cache for repeated phrases.
+pub static GUC_CLAUSE_CACHE: GucSetting<bool> = GucSetting::<bool>::new(true);
+
 /// Register all `pg_gse.*` GUCs during `_PG_init()`.
 pub fn register_gucs() {
     GucRegistry::define_enum_guc(
@@ -152,6 +159,24 @@ pub fn register_gucs() {
         GucContext::Userset,
         GucFlags::default(),
     );
+
+    GucRegistry::define_bool_guc(
+        c"pg_gse.t2s",
+        c"Convert Traditional Chinese to Simplified Chinese during text-search parsing.",
+        c"When enabled, Traditional Chinese documents are indexed as Simplified lexemes so Simplified and Traditional queries match seamlessly.",
+        &GUC_T2S,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_bool_guc(
+        c"pg_gse.clause_cache",
+        c"Enable L2 direct-mapped hot clause cache for repeated CJK clauses.",
+        c"Accelerates repeated clauses/phrases across large indexing and search workloads.",
+        &GUC_CLAUSE_CACHE,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
 }
 
 #[inline]
@@ -192,6 +217,16 @@ pub fn current_alpha_num() -> bool {
 #[inline]
 pub fn current_auto_sync() -> bool {
     GUC_AUTO_SYNC.get()
+}
+
+#[inline]
+pub fn current_t2s() -> bool {
+    GUC_T2S.get()
+}
+
+#[inline]
+pub fn current_clause_cache() -> bool {
+    GUC_CLAUSE_CACHE.get()
 }
 
 /// Return the parsed list of excluded POS tags from `pg_gse.pos_filter`, if non-empty.

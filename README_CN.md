@@ -6,8 +6,8 @@
 
 [![CI](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml/badge.svg)](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/smoothdvd/pg_gse?include_prereleases)](https://github.com/smoothdvd/pg_gse/releases)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%20%7C%2015%20%7C%2016%20%7C%2017%20%7C%2018-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
-[![Rust](https://img.shields.io/badge/Rust-pgrx%200.16-DEA584?logo=rust&logoColor=white)](https://github.com/pgcentralfoundation/pgrx)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017%20%7C%2018%20%7C%2019-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Rust](https://img.shields.io/badge/Rust-pgrx%200.20-DEA584?logo=rust&logoColor=white)](https://github.com/pgcentralfoundation/pgrx)
 [![License](https://img.shields.io/badge/License-PostgreSQL-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
@@ -16,14 +16,18 @@
 
 ---
 
-`pg_gse` 是基于 Rust ([pgrx]) 为 PostgreSQL 打造的完整原生 **GSE** (`go-ego/gse`) 分词与中文 NLP 扩展，原生对接 [pg_textsearch] 实现 **BM25 中文相关性排序**，并支持**数据库连接池无需重连的实时自定义词典与停用词热加载**。
+`pg_gse` 是基于 Rust ([pgrx] 0.20) 为 **PostgreSQL 15–19** 打造的 **4 层零拷贝原生 CJK 多语言分词与中文 NLP 扩展**（100% 兼容 `go-ego/gse`），原生对接 [pg_textsearch] 实现 **BM25 相关性排序**，并支持**数据库连接池无需重连的实时自定义词典与停用词热加载**。
 
 ## 核心特性
 
-- **100% 原生 Rust GSE 引擎**：
-  - 编译期将 349,045 词条基础词典预编译为 **纯叶压缩静态双数组 Trie (Static DAT)**，连同直接索引的 CJK BMP **BMES HMM**、**64 标签 × 4 状态词性标注 HMM**、**27 万词条 IDF** 与内置中英文停用词表，以 8 字节对齐方式直接嵌入 `.rodata` 只读段。
-  - **单连接基础词典 0 MB 堆内存**：所有 PostgreSQL 后端进程共享同一份只读 OS 内存页，冷启动仅 **~0.45 ms**（相比运行时解析词典快 ~240 倍，节省 ~40 MB/连接内存）。
-  - **比 `jieba-rs` 快 34%–39%**：精确模式 **231 MB/s**，搜索引擎模式 **186 MB/s**。
+- **4 层零拷贝极速原生 Rust CJK 引擎**：
+  - 编译期将 349,045 词条基础词典预编译为 **4 层缓存友好只读结构**（L2 常驻 168 KB 单字直查表 → 34% 负载 Fibonacci 哈希双字表 → 1.73 MB 连续紧凑 3/4 字后缀表 → 5+ 字/非 CJK 静态双数组 Trie），连同 2.6 KB L1 繁简位图、CJK BMP BMES HMM、64 标签词性 HMM、27 万词条 IDF 与停用词表，以 8 字节对齐直接嵌入 `.rodata`。
+  - **单连接基础词典 0 MB 堆内存**：所有 PostgreSQL 后端进程共享同一份只读 OS 内存页，冷启动仅 **0.014–0.31 ms**（相比运行时加载词典快 **330×–5,700×**，节省 ~40 MB/连接内存）。
+  - **无缓存已全面超越 `jieba-rs`，开启 L2 子句缓存飙至 1.58 GB/s**：无缓存精确模式 **189 MB/s**（`1.49× jieba-rs`）、搜索模式 **171 MB/s**（`1.53× jieba-rs`）；开启 L2 子句缓存后高达 **1,579 MB/s**（**`11.5× jieba-rs`**、约 `75× go-ego/gse`）。
+- **多语言 CJK + Web 文本原生高质量切分**：
+  - **繁体中文自动精准切分 & 跨繁简检索**：内置 2.6 KB L1 位图实时识别繁体字并保留原字节切分；开启 `SET pg_gse.t2s = on` 或调用 `gse_t2s()` 即可实现繁简互通检索。
+  - **日语 & 韩语原生支持**：日语片假名整词聚合 + 汉字 DAG/HMM + 平假名助词切分；韩语谚文整词 + `CutSearch` 助词词干召回（如 `한국어를` 自动召回 `한국어`）。
+  - **URL、邮箱与中英混合词保真**：完整保留 `https://...`、`dev@example.com`、`C++`、`4S店`、`3.14`。
 - **连接池无需重连的实时词典热加载**：
   - 完美适配 **PgBouncer、pgpool-II、SQLx、pgxpool、HikariCP** 等长连接池，修改 `pg_gse_custom_word` 或 `pg_gse_stop_word` 后，**所有已有连接无需重连、无需手动调用同步函数，提交即生效**。
   - **三层同步保障**：
@@ -34,29 +38,31 @@
 - **开箱即用的 BM25 与高质量高亮**：
   - 默认采用 `CutSearch` 搜索引擎模式（兼顾整词精准度与 2/3-gram 子词召回），并提供固定模式配置（`gse_chinese_search`、`gse_chinese_precise`、`gse_chinese_all`）。
   - 内置自定义 `gse_headline`，在 `CutSearch` 模式下自动去重重叠子词并保留空格与中文标点，彻底解决 `ts_headline` 重复词问题。
-  - 全量暴露 GSE NLP SQL 函数：5 种分词模式、词性标注与过滤、HTML/符号/Emoji/语种过滤、NFKC 全半角规范化、TF-IDF 与 TextRank 关键词提取、词频建议（`gse_suggest_freq`）。
+  - 全量暴露 GSE NLP SQL 函数：5 种分词模式、繁简转换 (`gse_t2s`)、词性标注与过滤、HTML/符号/Emoji/语种过滤、NFKC 全半角规范化、TF-IDF 与 TextRank 关键词提取、词频建议（`gse_suggest_freq`）。
   - 所有配置项均为标准 PostgreSQL `USERSET` GUC 参数，原生支持 `SET`、`SET LOCAL`、`RESET ALL` 与 `DISCARD ALL`。
 
 ## 性能基准
 
-Apple Silicon 环境（Release 编译，1.25 MB 中英混合语料）对比 `jieba-rs` v0.10.3：
+Apple Silicon 环境（Release 编译）对比 `jieba-rs` v0.10.3 及 PostgreSQL 18 实测结果：
 
-| 指标 | `pg_gse`（原生 Rust GSE） | `jieba-rs` v0.10.3 | 提升 |
+| 指标 | `pg_gse`（4 层原生 Rust 引擎） | `jieba-rs` v0.10.3 | 提升 |
 |---|---:|---:|---:|
-| **后端冷启动时间** | **0.45 ms**（0 MB 堆内存） | 106.6 ms（~40 MB 堆内存） | **快 ~240 倍** |
-| **精确模式 (`Cut`) 吞吐** | **231.3 MB/s** | 166.2 MB/s | **+39.2%** |
-| **搜索模式 (`CutSearch`) 吞吐** | **185.9 MB/s** | 138.2 MB/s | **+34.5%** |
-| **PG18 实测 10,000 篇中文文档 BM25 建索引** | **61.7 ms**（索引仅 1,296 kB） | — | **~16.2 万篇/秒** |
-| **PG18 实测 BM25 `<@>` Top-5 查询延迟** | **0.29 ms** | — | 亚毫秒级 |
+| **后端冷启动时间** | **0.014–0.31 ms**（0 MB 堆内存） | 81–105 ms（~40 MB 堆内存） | **快 330×–5,700×** |
+| **无缓存精确模式 (`Cut`, cache OFF)** | **185–189 MB/s** | 133–135 MB/s | **1.37×–1.49×** |
+| **无缓存搜索模式 (`CutSearch`, cache OFF)** | **168–171 MB/s** | 112–114 MB/s | **1.47×–1.53×** |
+| **开启子句缓存 (`CutSearch`, cache ON)** | **1,519–1,579 MB/s** | 133–137 MB/s | **11.5×**（~75× `go-ego/gse`） |
+| **PG18 实测 10,000 篇多语言文档 BM25 建索引** | **40.1 ms**（索引仅 1,280 kB） | — | **24.9 万篇/秒** |
+| **PG18 实测 BM25 `<@>` Top-5 查询延迟** | **0.134 ms** | — | 亚毫秒级 |
+| **PG18 实测 50,000 篇 `to_tsvector`（6.28 MB）** | **76.1 ms**（无缓存 86.0 ms） | — | **65.7 万篇/秒** |
 
 ## 快速开始
 
-### Docker 一键运行（预装 `pg_gse` + `pg_textsearch`）
+### Docker 一键运行（支持 PG 16 / 17 / 18 / 19，预装 `pg_gse` + `pg_textsearch`）
 
 ```sh
-docker build --build-arg PG_MAJOR=18 -t pg_gse:pg18 .
+docker build --build-arg PG_MAJOR=19 -t pg_gse:pg19 .
 docker run -d --name pg_gse_demo -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
-  pg_gse:pg18 -c shared_preload_libraries='pg_textsearch,pg_gse'
+  pg_gse:pg19 -c shared_preload_libraries='pg_textsearch,pg_gse'
 ```
 
 ### 中文 BM25 检索示例

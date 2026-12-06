@@ -1,21 +1,21 @@
 # Multi-stage Linux build, live-database verification, and runnable PostgreSQL
 # runtime image for pg_gse (+ pg_textsearch BM25).
 #
-#   docker build --build-arg PG_MAJOR=17 -t pg_gse:pg17 .
 #   docker build --build-arg PG_MAJOR=18 -t pg_gse:pg18 .
+#   docker build --build-arg PG_MAJOR=19 -t pg_gse:pg19 .
 #
 #   docker run -d --name pg_gse -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
-#     pg_gse:pg18 -c shared_preload_libraries='pg_textsearch,pg_gse'
+#     pg_gse:pg19 -c shared_preload_libraries='pg_textsearch,pg_gse'
 #
 # The build FAILS if anything breaks on Linux: clippy, unit tests, release
 # packaging, pg_textsearch build, or live-database M1/M2/Full-GSE/Pool tests.
 
-ARG PG_MAJOR=17
+ARG PG_MAJOR=18
 
 FROM debian:bookworm-slim AS builder
 
-ARG PG_MAJOR=17
-ARG PGRX_VERSION=0.16.1
+ARG PG_MAJOR=18
+ARG PGRX_VERSION=0.20.1
 ARG PG_TEXTSEARCH_REF=v1.4.0
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -124,7 +124,7 @@ RUN set -eux; \
 
 # 5) Lean, ready-to-run PostgreSQL runtime image with pg_gse (+ pg_textsearch) preinstalled.
 FROM postgres:${PG_MAJOR}-bookworm AS runtime
-ARG PG_MAJOR=17
+ARG PG_MAJOR=18
 COPY --from=builder /opt/pg_ext/lib/ /usr/lib/postgresql/${PG_MAJOR}/lib/
 COPY --from=builder /opt/pg_ext/extension/ /usr/share/postgresql/${PG_MAJOR}/extension/
 LABEL org.opencontainers.image.title="pg_gse" \

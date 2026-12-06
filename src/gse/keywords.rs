@@ -10,6 +10,7 @@ use crate::gse::dat::{DictView, StaticDat};
 use crate::gse::hmm::HmmModel;
 use crate::gse::pos::PosModel;
 use crate::gse::stopwords::StopWordsView;
+use crate::gse::t2s::T2sTable;
 
 #[inline]
 fn read_u32_le(b: &[u8], off: usize) -> u32 {
@@ -65,6 +66,7 @@ pub fn extract_tags_tfidf(
     dict: &DictView<'_>,
     hmm: &HmmModel,
     pos_model: &PosModel,
+    t2s: &T2sTable,
     idf_table: &IdfTable,
     stop_words: &StopWordsView<'_>,
     text: &str,
@@ -81,7 +83,7 @@ pub fn extract_tags_tfidf(
 
     if let Some(pos_list) = allowed_pos {
         let allowed: FxHashSet<&str> = pos_list.iter().copied().collect();
-        let spans = pos_segment(dict, pos_model, text, true, true, false, scratch);
+        let spans = pos_segment(dict, pos_model, t2s, text, true, true, false, scratch);
         for sp in spans {
             if matches!(sp.kind, TokenKind::Blank | TokenKind::Punct) {
                 continue;
@@ -107,11 +109,13 @@ pub fn extract_tags_tfidf(
         segment_into(
             dict,
             hmm,
+            t2s,
             text,
             CutMode::Precise,
             true,
             true,
             false,
+            true,
             scratch,
             &mut spans,
         );
@@ -157,6 +161,7 @@ pub fn extract_tags_tfidf(
 pub fn extract_tags_textrank(
     dict: &DictView<'_>,
     pos_model: &PosModel,
+    t2s: &T2sTable,
     stop_words: &StopWordsView<'_>,
     text: &str,
     top_k: usize,
@@ -171,7 +176,7 @@ pub fn extract_tags_textrank(
     let pos_slice = allowed_pos.unwrap_or(&default_pos);
     let allowed: FxHashSet<&str> = pos_slice.iter().copied().collect();
 
-    let spans = pos_segment(dict, pos_model, text, true, true, false, scratch);
+    let spans = pos_segment(dict, pos_model, t2s, text, true, true, false, scratch);
     let mut words: Vec<String> = Vec::with_capacity(spans.len());
     for sp in spans {
         if matches!(sp.kind, TokenKind::Blank | TokenKind::Punct) {

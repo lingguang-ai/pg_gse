@@ -6,8 +6,8 @@
 
 [![CI](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml/badge.svg)](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/smoothdvd/pg_gse?include_prereleases)](https://github.com/smoothdvd/pg_gse/releases)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%20%7C%2015%20%7C%2016%20%7C%2017%20%7C%2018-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
-[![Rust](https://img.shields.io/badge/Rust-pgrx%200.16-DEA584?logo=rust&logoColor=white)](https://github.com/pgcentralfoundation/pgrx)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017%20%7C%2018%20%7C%2019-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Rust](https://img.shields.io/badge/Rust-pgrx%200.20-DEA584?logo=rust&logoColor=white)](https://github.com/pgcentralfoundation/pgrx)
 [![License](https://img.shields.io/badge/License-PostgreSQL-blue.svg)](LICENSE)
 
 English | [简体中文](README_CN.md)
@@ -16,47 +16,50 @@ English | [简体中文](README_CN.md)
 
 ---
 
-`pg_gse` brings a complete, zero-copy Rust port of **GSE** (`go-ego/gse`) directly into PostgreSQL as a native `TEXT SEARCH PARSER` and full NLP SQL suite. It plugs seamlessly into [pg_textsearch] for **BM25 relevance-ranked Chinese search**, starts in **< 1 ms with 0 MB per-connection base dictionary heap**, runs **34–39% faster than `jieba-rs`**, and **hot-reloads custom dictionaries & stop words across all pooled database connections in real time — without reconnecting**.
+`pg_gse` brings a **4-tier zero-copy native Rust CJK & multilingual NLP engine** (100% GSE / `go-ego/gse` compatible) directly into PostgreSQL 15–19 as a native `TEXT SEARCH PARSER` and full SQL NLP suite. It plugs seamlessly into [pg_textsearch] for **BM25 relevance-ranked CJK search**, starts in **< 0.3 ms with 0 MB per-connection base dictionary heap**, reaches **189 MB/s raw uncached (1.4–1.5× `jieba-rs`) and 1.58 GB/s cached (11.5× `jieba-rs`, ~75× `go-ego/gse`)**, handles **Simplified & Traditional Chinese, Japanese, Korean, URLs, and emails**, and **hot-reloads custom dictionaries & stop words across all pooled database connections in real time — without reconnecting**.
 
 ## Why `pg_gse`?
 
 | Feature | `pg_gse` (Rust) | `zhparser` (C / SCWS) | `pg_jieba` (C++ / cppjieba) |
 |---|---|---|---|
 | **Memory safety** | Safe Rust ([pgrx]) | C (SCWS, largely unmaintained) | C++ (dormant since 2023) |
-| **PostgreSQL 17 & 18 support** | ✅ PG 14–18 | Partial / manual patches | Often broken on modern PG |
-| **Base dict RAM per connection** | **0 MB heap** (shared `.rodata` Static DAT) | mmap `.xdb` or per-conn RAM | ~30–50 MB × N connections |
-| **Cold start per backend** | **~0.5 ms** | Fast (`.xdb`) | ~100–300 ms |
+| **PostgreSQL 15–19 support** | ✅ **PG 15, 16, 17, 18, 19** | Partial / manual patches | Often broken on modern PG |
+| **Base dict RAM per connection** | **0 MB heap** (4-tier shared `.rodata`) | mmap `.xdb` or per-conn RAM | ~30–50 MB × N connections |
+| **Cold start per backend** | **~0.01–0.3 ms** | Fast (`.xdb`) | ~100–300 ms |
+| **Throughput** | **189 MB/s raw · 1.58 GB/s cached** | ~10–25 MB/s | ~15–40 MB/s |
+| **Multilingual CJK** | ✅ **Simplified + Traditional (T2S) + Japanese + Korean + URLs/Emails** | Chinese only | Simplified Chinese only |
 | **Native BM25 (`pg_textsearch`)** | ✅ First-class (`CutSearch` default) | Manual setup | Manual setup |
 | **Real-time custom dict across connection pools (zero reconnects)** | ✅ **Automatic** (Shmem + PG Sinval + Triggers) | ❌ Manual reload / reconnect | ❌ Text file + per-conn reload |
 | **Delete/suppress built-in words** | ✅ SQL table / `gse_delete_word()` | ❌ | ❌ |
 | **Clean `ts_headline` in `CutSearch`** | ✅ Custom `gse_headline` (zero duplicate subwords) | N/A | Duplicated subwords |
-| **Full NLP SQL API** | ✅ Cut modes, POS, Stop words, HTML/Text filters, TF-IDF, TextRank | Basic segmentation | Basic segmentation |
+| **Full NLP SQL API** | ✅ Cut modes, T2S, POS, Stop words, HTML/Text filters, TF-IDF, TextRank | Basic segmentation | Basic segmentation |
 
 ## Architecture
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  PostgreSQL Query / pg_textsearch BM25 Index / GIN tsvector Index          │
+│  PostgreSQL 15–19 / pg_textsearch BM25 Index / GIN tsvector Index          │
 │    CREATE INDEX docs_bm25 ON docs USING bm25(content)                      │
 │        WITH (text_config = 'public.gse_chinese');                          │
 └──────────────────────────────────┬─────────────────────────────────────────┘
                                    │
                                    ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  pg_gse TEXT SEARCH PARSER (zero-copy spans, 8 lextypes, gse_headline)     │
+│  Zero-Copy TEXT SEARCH PARSER (ParserInput::Borrowed, 8 lextypes, HL)      │
 │    word · subword · asciiword · numword  ──► simple (indexed)              │
 │    punct · blank · stopword · posfiltered ──► unmapped (preserved in HL)   │
 └──────────────────────────────────┬─────────────────────────────────────────┘
                                    │ ~1 ns Shmem / ~5 ns Sinval freshness check
                                    ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  Native Rust GSE Engine (src/gse/)                                         │
+│  4-Tier Hyper-Speed Native Rust CJK Engine (src/gse/)                      │
 │  ┌────────────────────────────────────┐ ┌────────────────────────────────┐ │
 │  │ Shared .rodata (0 MB heap/backend) │ │ Dynamic Per-DB Overlay (<1 ms) │ │
-│  │ • Pure-leaf Static DAT (349k words)│ │ • pg_gse_custom_word (add/del) │ │
-│  │ • Direct-indexed CJK BMP BMES HMM  │ │ • pg_gse_stop_word (add/unstop)│ │
-│  │ • 64-tag × 4-state CSR POS HMM     │ │ • Auto-synced on ALL backends  │ │
-│  │ • 270k-term IDF + Stop Words DAT   │ │   without reconnecting pools!  │ │
+│  │ • Tier 1: L2 1-char BMP (168 KB)   │ │ • pg_gse_custom_word (add/del) │ │
+│  │ • Tier 2: Fibonacci Bigram (4.2MB) │ │ • pg_gse_stop_word (add/unstop)│ │
+│  │ • Tier 3: Flat 3/4-char (1.73 MB)  │ │ • L2 Direct-Mapped ClauseCache │ │
+│  │ • Tier 4: 5+/non-CJK DAT (200 KB)  │ │ • Auto-synced on ALL backends  │ │
+│  │ • T2S 2.6 KB L1 bitset + BMES/POS  │ │   without reconnecting pools!  │ │
 │  └────────────────────────────────────┘ └────────────────────────────────┘ │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -65,15 +68,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep technical details and 
 
 ## Benchmarks
 
-Measured on Apple Silicon (release build, 1.25 MB mixed Chinese/English corpus) vs `jieba-rs` v0.10.3:
+Measured on Apple Silicon (release build) comparing `pg_gse` against `jieba-rs` v0.10.3 on both a **1.01 MB unique corpus (cache OFF)** and a **3.12 MB real-world repeated corpus (cache ON)**, plus live PostgreSQL 18 SQL benchmarks:
 
-| Benchmark | `pg_gse` (native Rust GSE) | `jieba-rs` v0.10.3 | Result |
+| Benchmark | `pg_gse` (4-Tier Rust Engine) | `jieba-rs` v0.10.3 | Result |
 |---|---:|---:|---:|
-| **Backend cold init** | **0.45 ms** (0 MB heap) | 106.6 ms (~40 MB heap) | **~240x faster** |
-| **`Cut` (Precise) throughput** | **231.3 MB/s** | 166.2 MB/s | **+39.2% faster** |
-| **`CutSearch` throughput** | **185.9 MB/s** | 138.2 MB/s | **+34.5% faster** |
-| **Live PG18 BM25 index build (10,000 Chinese docs)** | **61.7 ms** (1,296 kB) | — | **~162k docs/s** |
-| **Live PG18 BM25 `<@>` top-5 query** | **0.29 ms** | — | Sub-millisecond |
+| **Backend cold init** | **0.014–0.31 ms** (0 MB heap) | 81–105 ms (~40 MB heap) | **330×–5,700× faster** |
+| **Uncached `Cut` (Precise, cache OFF)** | **185–189 MB/s** | 133–135 MB/s | **1.37×–1.49× faster** |
+| **Uncached `CutSearch` (cache OFF)** | **168–171 MB/s** | 112–114 MB/s | **1.47×–1.53× faster** |
+| **Cached `CutSearch` (cache ON)** | **1,519–1,579 MB/s** | 133–137 MB/s | **11.5× faster** (~75× `go-ego/gse`) |
+| **Live PG18 BM25 index build (10k multilingual docs)** | **40.1 ms** (1,280 kB) | — | **249k docs/s** |
+| **Live PG18 BM25 `<@>` top-5 query** | **0.134 ms** | — | Sub-millisecond |
+| **Live PG18 `to_tsvector` (50k docs, 6.28 MB, 1.11M lexemes)** | **76.1 ms** (86.0 ms uncached) | — | **657k docs/s** (14.6M lex/s) |
 
 Reproduce locally:
 ```sh
@@ -85,24 +90,25 @@ cargo test --locked --lib --release --no-default-features --features pg18 -- --n
 ### Option 1: Docker (Includes `pg_gse` + `pg_textsearch` Ready to Run)
 
 ```sh
-docker build --build-arg PG_MAJOR=18 -t pg_gse:pg18 .
+# Supports PG_MAJOR=16, 17, 18, or 19
+docker build --build-arg PG_MAJOR=19 -t pg_gse:pg19 .
 docker run -d --name pg_gse_demo -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
-  pg_gse:pg18 -c shared_preload_libraries='pg_textsearch,pg_gse'
+  pg_gse:pg19 -c shared_preload_libraries='pg_textsearch,pg_gse'
 ```
 
 ### Option 2: Prebuilt Linux Release Tarball
 
-Download the release tarball matching your PostgreSQL major version (`pg16`, `pg17`, or `pg18`) from [GitHub Releases](https://github.com/smoothdvd/pg_gse/releases) and extract into `$(pg_config --pkglibdir)` / `$(pg_config --sharedir)/extension`.
+Download the release tarball matching your PostgreSQL major version (`pg16`, `pg17`, `pg18`, or `pg19`) from [GitHub Releases](https://github.com/smoothdvd/pg_gse/releases) and extract into `$(pg_config --pkglibdir)` / `$(pg_config --sharedir)/extension`.
 
 ### Option 3: Build From Source (`cargo-pgrx`)
 
 ```sh
-cargo install cargo-pgrx --version 0.16.1 --locked
-cargo pgrx init --pg18 "$(which pg_config)"
-cargo pgrx install --release --no-default-features --features pg18 --pg-config "$(which pg_config)"
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg19 "$(which pg_config)"
+cargo pgrx install --release --no-default-features --features pg19 --pg-config "$(which pg_config)"
 ```
 
-*(Supports `pg14`, `pg15`, `pg16`, `pg17`, and `pg18` Cargo features.)*
+*(Supports `pg15`, `pg16`, `pg17`, `pg18`, and `pg19` Cargo features.)*
 
 ---
 
@@ -200,6 +206,16 @@ SELECT gse_normalize('ＡＢＣ１２３', true, true);
 SELECT * FROM gse_extract_tags('自然语言处理是人工智能领域的重要研究方向。现代搜索引擎利用BM25算法对海量中文文档进行高效检索。', 5);
 SELECT * FROM gse_textrank('自然语言处理是人工智能领域的重要研究方向。现代搜索引擎利用BM25算法对海量中文文档进行高效检索。', 5);
 
+-- Multilingual CJK (Simplified, Traditional + T2S, Japanese, Korean) & Web tokens
+SELECT gse_cut('自然語言處理與資料庫引擎');                    -- => {自然語言,處理,與,資料庫,引擎}
+SELECT gse_t2s('自然語言處理與資料庫引擎');                    -- => 自然语言处理与资料库引擎
+SET pg_gse.t2s = on;                                         -- cross-script Traditional <-> Simplified matching!
+SELECT to_tsvector('gse_chinese', '自然語言處理') @@ to_tsquery('gse_chinese', '自然语言'); -- => true
+RESET pg_gse.t2s;
+SELECT gse_cut('東京タワーでラーメンを食べる');                -- => {東京,タワー,で,ラーメン,を,食,べる}
+SELECT gse_cut_search('한국어를 처리하는 자연어 엔진');        -- emits stem `한국어` + `한국어를`!
+SELECT gse_cut('访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com');
+
 -- Dictionary inspection & frequency tuning
 SELECT * FROM gse_find('自然语言');
 SELECT gse_suggest_freq('台中');
@@ -225,6 +241,8 @@ All GUCs are `USERSET` and obey `SET`, `SET LOCAL`, `RESET ALL`, and `DISCARD AL
 | `pg_gse.lowercase` | `on` | Case-fold ASCII tokens |
 | `pg_gse.normalize_width` | `on` | Normalize fullwidth ASCII letters/digits/spaces (NFKC) while preserving Chinese punctuation |
 | `pg_gse.alpha_num` | `on` | Keep mixed CJK+ASCII compounds intact (`4S店`, `A股`, `C++`) |
+| `pg_gse.t2s` | `off` | Convert Traditional Chinese to Simplified in parser for cross-script matching (Traditional Chinese is segmented accurately even when `off`) |
+| `pg_gse.clause_cache` | `on` | Enable L2 direct-mapped clause cache (up to 1.58 GB/s throughput, automatically invalidated on dict updates) |
 | `pg_gse.pos_filter` | `''` | Comma-separated POS tags to exclude in parser (e.g. `'x,uj,y'`) |
 | `pg_gse.auto_sync` | `on` | Real-time cross-backend custom dict & stop-word hot-reload |
 
