@@ -1263,14 +1263,14 @@ fn build_crf_model(
     // Averaged Structured Perceptron in the exact 65,536-bucket hashed weight space.
     let mut w = vec![[0.0f64; 4]; CRF_BUCKETS];
     let mut w_sum = vec![[0.0f64; 4]; CRF_BUCKETS];
-    let mut trans = [[0.0f64; 4]; 4];
+    let trans = [[0.0f64; 4]; 4];
     let mut trans_sum = [[0.0f64; 4]; 4];
 
     // Modest positive prior on F0 (`dag_tags[t] == s`) so ordinary unseen text smoothly
     // inherits the 349,045-word 4-tier DAG unless context/morphology overrides it.
     for s in [STATE_B, STATE_M, STATE_E, STATE_S] {
         let bk = feature_bucket(0, s as u64, 0, 0);
-        w[bk][s] = 3.5;
+        w[bk][s] = 4.0;
     }
 
     let epochs = 18usize;
@@ -1355,14 +1355,14 @@ fn build_crf_model(
                             w[bk][p] -= 1.0;
                         }
                     }
-                    if t > 0 {
-                        let gp = smp.gold[t - 1] as usize;
-                        let pp = pred[t - 1] as usize;
-                        if gp != pp || g != p {
-                            trans[gp][g] += 0.5;
-                            trans[pp][p] -= 0.5;
-                        }
-                    }
+                }
+                // Residual anchor: keep F0 as a pure DAG-agreement prior so sparse
+                // ambiguity updates learn lexical/affix residuals instead of drifting
+                // the global M-state baseline for unseen 3/4-char dictionary words.
+                for s in [STATE_B, STATE_M, STATE_E, STATE_S] {
+                    let bk = feature_bucket(0, s as u64, 0, 0);
+                    w[bk] = [0.0; 4];
+                    w[bk][s] = 6.0;
                 }
             }
 

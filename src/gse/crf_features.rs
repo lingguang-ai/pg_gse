@@ -127,11 +127,17 @@ pub fn extract_char_features(
         7
     };
 
+    let affix_bk = if am1 != 0 || a0 != 0 || ap1 != 0 {
+        feature_bucket(14, am1, a0, (ap1 << 3) | d0)
+    } else {
+        feature_bucket(14, c0, d0, 0)
+    };
+
     [
         feature_bucket(0, d0, 0, 0),
-        feature_bucket(1, dm1, d0, 0),
-        feature_bucket(2, d0, dp1, 0),
-        feature_bucket(3, m0, d0, 0),
+        feature_bucket(1, c0, d0, dm1),
+        feature_bucket(2, c0, d0, dp1),
+        feature_bucket(3, c0, m0, d0),
         feature_bucket(4, c0, 0, 0),
         feature_bucket(5, cm1, 0, 0),
         feature_bucket(6, cm2, 0, 0),
@@ -142,7 +148,7 @@ pub fn extract_char_features(
         feature_bucket(11, cm1, cp1, 0),
         feature_bucket(12, cm2, cm1, 0),
         feature_bucket(13, cp1, cp2, 0),
-        feature_bucket(14, am1, a0, (ap1 << 3) | d0),
-        feature_bucket(15, mm1, m0, mp1),
+        affix_bk,
+        feature_bucket(15, c0, mm1, (m0 << 4) | mp1),
     ]
 }

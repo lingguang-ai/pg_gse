@@ -488,8 +488,9 @@ pub(crate) fn match_cjk_date_components(
     empty
 }
 
-/// Match a short CJK quoted term (`“...”`, `‘...’`, `「...」`, `『...』`, `《...》`) containing
-/// `2..=8` CJK/ASCII-alphanumeric characters with no inner punctuation or spaces.
+/// Match a short CJK quoted term/title (`“...”`, `‘...’`, `「...」`, `『...』`, `《...》`)
+/// containing `2..=12` CJK/ASCII-alphanumeric characters (optionally separated by middle
+/// dot `·`) with no inner sentence punctuation or spaces.
 ///
 /// Returns `(open_len, inner_end, total_len)` on match, or `(0, 0, 0)`.
 #[inline]
@@ -519,7 +520,7 @@ fn match_quoted_cjk_term(text: &str, bytes: &[u8], i: usize) -> (usize, usize, u
 
     while pos < bytes.len() {
         if bytes[pos..].starts_with(close_pat) {
-            if (2..=8).contains(&n_chars) && has_cjk {
+            if (2..=12).contains(&n_chars) && has_cjk {
                 return (open_len, pos, (pos - i) + close_len);
             }
             return (0, 0, 0);
@@ -527,11 +528,11 @@ fn match_quoted_cjk_term(text: &str, bytes: &[u8], i: usize) -> (usize, usize, u
         let ch = text[pos..].chars().next().unwrap();
         if is_han(ch) {
             has_cjk = true;
-        } else if !ch.is_ascii_alphanumeric() {
+        } else if !ch.is_ascii_alphanumeric() && ch != '·' {
             return (0, 0, 0);
         }
         n_chars += 1;
-        if n_chars > 8 {
+        if n_chars > 12 {
             return (0, 0, 0);
         }
         pos += ch.len_utf8();
@@ -963,39 +964,39 @@ fn segment_multilingual_blocks(
                         kind: TokenKind::Punct,
                     });
                 }
-                // Emit inner constituent subwords (respecting T2S & `use_hmm`, for unquoted
-                // query recall in tsvector/BM25; deduplicated by `gse_headline` and omitted
-                // from `gse_cut_smart()` and `gse_tokenize(..., 'smart')`).
+                // Emit inner constituent subwords (splitting on `·` if present, respecting T2S
+                // & `use_hmm`, for unquoted query recall in tsvector/BM25; deduplicated by
+                // `gse_headline` and omitted from `gse_cut_smart()` and `gse_tokenize`).
                 let mut tmp = std::mem::take(&mut scratch.temp_spans);
                 tmp.clear();
-                if t2s.has_traditional(inner) {
-                    let mut t2s_buf = std::mem::take(&mut scratch.t2s_buf);
-                    t2s.convert_into(inner, &mut t2s_buf);
-                    if use_hmm {
-                        cut_block_dag_hmm_fast(
-                            dict,
-                            hmm,
-                            &t2s_buf,
-                            inner_start,
-                            false,
-                            scratch,
-                            &mut tmp,
-                        );
-                    } else {
-                        cut_block_dag_no_hmm_fast(
-                            dict,
-                            &t2s_buf,
-                            inner_start,
-                            false,
-                            scratch,
-                            &mut tmp,
-                        );
+                let mut seg_off = 0usize;
+                for part in inner.split('·') {
+                    if !part.is_empty() {
+                        let part_start = inner_start + seg_off;
+                        if t2s.has_traditional(part) {
+                            let mut t2s_buf = std::mem::take(&mut scratch.t2s_buf);
+                            t2s.convert_into(part, &mut t2s_buf);
+                            if use_hmm {
+                                cut_block_dag_hmm_fast(
+                                    dict, hmm, &t2s_buf, part_start, false, scratch, &mut tmp,
+                                );
+                            } else {
+                                cut_block_dag_no_hmm_fast(
+                                    dict, &t2s_buf, part_start, false, scratch, &mut tmp,
+                                );
+                            }
+                            scratch.t2s_buf = t2s_buf;
+                        } else if use_hmm {
+                            cut_block_dag_hmm_fast(
+                                dict, hmm, part, part_start, false, scratch, &mut tmp,
+                            );
+                        } else {
+                            cut_block_dag_no_hmm_fast(
+                                dict, part, part_start, false, scratch, &mut tmp,
+                            );
+                        }
                     }
-                    scratch.t2s_buf = t2s_buf;
-                } else if use_hmm {
-                    cut_block_dag_hmm_fast(dict, hmm, inner, inner_start, false, scratch, &mut tmp);
-                } else {
-                    cut_block_dag_no_hmm_fast(dict, inner, inner_start, false, scratch, &mut tmp);
+                    seg_off += part.len() + '·'.len_utf8();
                 }
                 if tmp.len() > 1 {
                     for sp in &tmp {

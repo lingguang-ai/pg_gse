@@ -1224,6 +1224,28 @@ mod unit_tests {
             "got: {:?}",
             unseen
         );
+
+        // 5) Real-world Macau event sentence: unseen 4-char dict word `威尼斯人` stays intact
+        //    and middle-dot quoted title `“智链中葡·黄金大通道”` is preserved cleanly!
+        let macau = eng.cut_words(
+            "12月4日上午，“智链中葡·黄金大通道”项目启动仪式在澳门威尼斯人金光会展中心主会场举行。",
+            CutMode::Smart,
+            true,
+            true,
+            false,
+        );
+        assert!(macau.contains(&"12月4日".to_string()), "got: {:?}", macau);
+        assert!(
+            macau.contains(&"智链中葡·黄金大通道".to_string()),
+            "got: {:?}",
+            macau
+        );
+        assert!(
+            macau.contains(&"威尼斯人".to_string()),
+            "4-char dict word over-split: {:?}",
+            macau
+        );
+        assert!(macau.contains(&"会展中心".to_string()), "got: {:?}", macau);
     }
 
     #[test]
