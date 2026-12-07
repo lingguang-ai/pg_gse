@@ -961,6 +961,42 @@ mod unit_tests {
     }
 
     #[test]
+    fn test_cjk_dates_and_tfidf_noise_filter() {
+        let eng = GseEngine::new();
+        let sent = "12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。";
+        let precise = eng.cut_words(sent, CutMode::Precise, true, true, true);
+        assert_eq!(precise[0], "12月2日");
+        assert!(precise.contains(&"市场监管".to_string()));
+
+        let search = eng.cut_words(sent, CutMode::Search, true, true, true);
+        assert!(search.contains(&"12月2日".to_string()));
+        assert!(search.contains(&"12月".to_string()));
+        assert!(search.contains(&"2日".to_string()));
+
+        // Mid-sentence full date + time (and verify exam scores like 100分 are not misclassified)
+        let mid = eng.cut_words(
+            "会议于2026年12月2日10时30分召开，满分100分",
+            CutMode::Precise,
+            true,
+            true,
+            true,
+        );
+        assert!(mid.contains(&"2026年12月2日".to_string()), "got: {:?}", mid);
+        assert!(mid.contains(&"10时30分".to_string()), "got: {:?}", mid);
+        assert!(!mid.contains(&"100分".to_string()), "got: {:?}", mid);
+
+        // POS tagging marks CJK dates as `t`
+        let pos = eng.pos(sent, true, true, false);
+        assert_eq!(&sent[pos[0].start as usize..pos[0].end as usize], "12月2日");
+        assert_eq!(pos[0].pos, "t");
+
+        // TF-IDF excludes pure numeric & date noise
+        let tags = eng.extract_tags(sent, 8, None);
+        assert!(!tags.iter().any(|(w, _)| w == "12" || w == "12月2日"));
+        assert!(tags.iter().any(|(w, _)| w == "市场监管" || w == "共谋"));
+    }
+
+    #[test]
     fn test_benchmark_vs_jieba_rs() {
         use std::time::Instant;
 

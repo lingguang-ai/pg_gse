@@ -5,7 +5,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::gse::dag::{pos_segment, segment_into, CutMode, SegmenterScratch, TokenKind};
+use crate::gse::dag::{
+    match_cjk_date_components, pos_segment, segment_into, CutMode, SegmenterScratch, TokenKind,
+};
 use crate::gse::dat::{DictView, StaticDat};
 use crate::gse::hmm::HmmModel;
 use crate::gse::pos::PosModel;
@@ -58,6 +60,17 @@ impl IdfTable {
             self.median_idf as f64
         }
     }
+}
+
+/// Return true for pure numeric or CJK date/time tokens (e.g. `12`, `3.14`, `12月2日`, `2026年`)
+/// that should not dominate default TF-IDF keyword extraction.
+#[inline]
+fn is_numeric_or_date_noise(kind: TokenKind, w: &str) -> bool {
+    if kind == TokenKind::NumWord {
+        return true;
+    }
+    let b = w.as_bytes();
+    !b.is_empty() && b[0].is_ascii_digit() && match_cjk_date_components(b, 0).0 == b.len()
 }
 
 /// Extract top-K keywords via TF-IDF (`go-ego/gse/hmm/idf` parity).
@@ -124,7 +137,10 @@ pub fn extract_tags_tfidf(
                 continue;
             }
             let w = sp.as_str(text).trim();
-            if w.chars().count() < 2 || stop_words.is_stop(w) {
+            if w.chars().count() < 2
+                || is_numeric_or_date_noise(sp.kind, w)
+                || stop_words.is_stop(w)
+            {
                 continue;
             }
             let key = if w.is_ascii() {

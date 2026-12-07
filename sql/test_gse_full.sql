@@ -220,4 +220,16 @@ SELECT 'clause_cache_toggle_ok=' || (
                to_tsvector('gse_chinese', '自然语言处理是人工智能的重要方向') AS v
     ) sub)
 )::text;
+
+SELECT 'cjk_date_and_tfidf_ok=' || (
+    ((gse_cut('12月2日，市场监管总局发布会召开'))[1] = '12月2日')
+    AND ('12月' = ANY(gse_cut_search('12月2日，市场监管总局发布会召开')))
+    AND ('2026年12月2日' = ANY(gse_cut('会议于2026年12月2日10时30分召开')))
+    AND ('10时30分' = ANY(gse_cut('会议于2026年12月2日10时30分召开')))
+    AND (SELECT pos = 't' FROM gse_pos('12月2日，市场监管总局发布会召开') WHERE token = '12月2日' LIMIT 1)
+    AND NOT EXISTS (
+        SELECT 1 FROM gse_extract_tags('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。', 8)
+        WHERE word IN ('12', '12月2日')
+    )
+)::text;
 RESET ALL;

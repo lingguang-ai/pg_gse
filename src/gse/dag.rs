@@ -345,6 +345,143 @@ fn is_alnum_connector(bytes: &[u8], i: usize) -> bool {
     }
 }
 
+/// Match a CJK date or time entity starting at `bytes[i..]` (e.g. `2026年12月2日`,
+/// `12月2日`, `2026年`, `12月`, `10时30分`).
+///
+/// Returns `(total_bytes, components, comp_count)` on the stack (zero allocations).
+/// Guarded by a 1-cycle `bytes[i].is_ascii_digit()` check so non-digit CJK text pays zero cost.
+#[inline]
+pub(crate) fn match_cjk_date_components(
+    bytes: &[u8],
+    i: usize,
+) -> (usize, [(usize, usize); 3], usize) {
+    let empty = (0, [(0, 0); 3], 0);
+    let len = bytes.len();
+    if i >= len || !bytes[i].is_ascii_digit() {
+        return empty;
+    }
+    // Don't split inside an alphanumeric/decimal token like `v2.12月` or `A3年`.
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.') {
+        return empty;
+    }
+
+    // UTF-8 constants for CJK date/time units:
+    // 年 = E5 B9 B4, 月 = E6 9C 88, 日 = E6 97 A5, 号 = E5 8F B7, 號 = E8 99 9F
+    // 时 = E6 97 B6, 時 = E6 99 82, 点 = E7 82 B9, 點 = E9 BB 9E, 分 = E5 88 86, 秒 = E7 A7 92
+    let scan_digits = |pos: usize, max_d: usize| -> (usize, u32) {
+        let mut p = pos;
+        let mut val = 0u32;
+        let mut cnt = 0usize;
+        while p < len && bytes[p].is_ascii_digit() {
+            cnt += 1;
+            if cnt > max_d {
+                return (0, 0);
+            }
+            val = val * 10 + (bytes[p] - b'0') as u32;
+            p += 1;
+        }
+        (cnt, val)
+    };
+
+    let mut comps = [(0usize, 0usize); 3];
+    let mut count = 0usize;
+    let mut cur = i;
+
+    // 1) Try Date: [YYYY年][MM月][DD日|号|號]
+    // Year (1..4 digits + 年)
+    {
+        let (dc, _) = scan_digits(cur, 4);
+        if dc >= 1 && cur + dc + 3 <= len && &bytes[cur + dc..cur + dc + 3] == "年".as_bytes() {
+            comps[count] = (cur, cur + dc + 3);
+            count += 1;
+            cur += dc + 3;
+        }
+    }
+    // Month (1..2 digits, 1..=12 + 月)
+    {
+        let (dc, val) = scan_digits(cur, 2);
+        if dc >= 1
+            && (1..=12).contains(&val)
+            && cur + dc + 3 <= len
+            && &bytes[cur + dc..cur + dc + 3] == "月".as_bytes()
+        {
+            comps[count] = (cur, cur + dc + 3);
+            count += 1;
+            cur += dc + 3;
+        }
+    }
+    // Day (1..2 digits, 1..=31 + 日|号|號)
+    {
+        let (dc, val) = scan_digits(cur, 2);
+        if dc >= 1
+            && (1..=31).contains(&val)
+            && cur + dc + 3 <= len
+            && (&bytes[cur + dc..cur + dc + 3] == "日".as_bytes()
+                || &bytes[cur + dc..cur + dc + 3] == "号".as_bytes()
+                || &bytes[cur + dc..cur + dc + 3] == "號".as_bytes())
+        {
+            comps[count] = (cur, cur + dc + 3);
+            count += 1;
+            cur += dc + 3;
+        }
+    }
+    if count > 0 {
+        return (cur - i, comps, count);
+    }
+
+    // 2) Try Time: [HH时|時|点|點][MM分][SS秒]
+    // Require either Hour+Minute or Minute+Second (or explicit HH时/時) so scores like `50分` are not misclassified.
+    cur = i;
+    let mut has_hour = false;
+    {
+        let (dc, val) = scan_digits(cur, 2);
+        if dc >= 1
+            && val <= 24
+            && cur + dc + 3 <= len
+            && (&bytes[cur + dc..cur + dc + 3] == "时".as_bytes()
+                || &bytes[cur + dc..cur + dc + 3] == "時".as_bytes()
+                || &bytes[cur + dc..cur + dc + 3] == "点".as_bytes()
+                || &bytes[cur + dc..cur + dc + 3] == "點".as_bytes())
+        {
+            let is_shi = &bytes[cur + dc..cur + dc + 3] == "时".as_bytes()
+                || &bytes[cur + dc..cur + dc + 3] == "時".as_bytes();
+            comps[count] = (cur, cur + dc + 3);
+            count += 1;
+            cur += dc + 3;
+            has_hour = is_shi;
+        }
+    }
+    {
+        let (dc, val) = scan_digits(cur, 2);
+        if dc >= 1
+            && val <= 59
+            && cur + dc + 3 <= len
+            && &bytes[cur + dc..cur + dc + 3] == "分".as_bytes()
+        {
+            comps[count] = (cur, cur + dc + 3);
+            count += 1;
+            cur += dc + 3;
+        }
+    }
+    {
+        let (dc, val) = scan_digits(cur, 2);
+        if dc >= 1
+            && val <= 59
+            && cur + dc + 3 <= len
+            && &bytes[cur + dc..cur + dc + 3] == "秒".as_bytes()
+        {
+            comps[count] = (cur, cur + dc + 3);
+            count += 1;
+            cur += dc + 3;
+        }
+    }
+    if count >= 2 || has_hour {
+        return (cur - i, comps, count);
+    }
+
+    empty
+}
+
 /// Detect `http://...` or `https://...` URL starting at `bytes[i..]`.
 #[inline]
 fn match_url_len(bytes: &[u8], i: usize) -> usize {
@@ -740,6 +877,29 @@ fn segment_multilingual_blocks(
             }
         }
 
+        // Fast check for CJK date/time entities (`2026年12月2日`, `12月2日`, `10时30分`).
+        if alpha_num && bytes[i].is_ascii_digit() {
+            let (dlen, comps, cnt) = match_cjk_date_components(bytes, i);
+            if dlen > 0 {
+                if (cut_search || cut_all) && cnt >= 2 {
+                    for &(cs, ce) in &comps[..cnt] {
+                        out.push(TokenSpan {
+                            start: cs as u32,
+                            end: ce as u32,
+                            kind: TokenKind::Subword,
+                        });
+                    }
+                }
+                out.push(TokenSpan {
+                    start: i as u32,
+                    end: (i + dlen) as u32,
+                    kind: TokenKind::Word,
+                });
+                i += dlen;
+                continue;
+            }
+        }
+
         let (cls, clen) = classify_char_script(text, bytes, i, alpha_num);
         match cls {
             ScriptClass::HanBlock => {
@@ -767,6 +927,12 @@ fn segment_multilingual_blocks(
                             has_non_ascii = true;
                             i += 3;
                             continue;
+                        }
+                        if alpha_num
+                            && b.is_ascii_digit()
+                            && match_cjk_date_components(bytes, i).0 > 0
+                        {
+                            break;
                         }
                         let (next_cls, step) = classify_char_script(text, bytes, i, alpha_num);
                         if next_cls != ScriptClass::HanBlock {
@@ -798,11 +964,17 @@ fn segment_multilingual_blocks(
                         i += clen;
                     }
                     while i < len {
+                        let b = unsafe { *bytes.get_unchecked(i) };
+                        if alpha_num
+                            && b.is_ascii_digit()
+                            && match_cjk_date_components(bytes, i).0 > 0
+                        {
+                            break;
+                        }
                         let (next_cls, step) = classify_char_script(text, bytes, i, alpha_num);
                         if next_cls != ScriptClass::HanBlock {
                             break;
                         }
-                        let b = unsafe { *bytes.get_unchecked(i) };
                         if b >= 0x80 {
                             has_non_ascii = true;
                             if !has_trad && (0xE4..=0xE9).contains(&b) && i + 2 < len {
@@ -1366,6 +1538,19 @@ pub fn pos_segment(
     let mut i = 0usize;
 
     while i < len {
+        if alpha_num && bytes[i].is_ascii_digit() {
+            let (dlen, _, _) = match_cjk_date_components(bytes, i);
+            if dlen > 0 {
+                out.push(PosSpan {
+                    start: i as u32,
+                    end: (i + dlen) as u32,
+                    pos: "t".to_string(),
+                    kind: TokenKind::Word,
+                });
+                i += dlen;
+                continue;
+            }
+        }
         let (cls, clen) = classify_char_script(text, bytes, i, alpha_num);
         match cls {
             ScriptClass::HanBlock => {
@@ -1373,6 +1558,12 @@ pub fn pos_segment(
                 let mut has_non_ascii = bytes[i] >= 0x80;
                 i += clen;
                 while i < len {
+                    if alpha_num
+                        && bytes[i].is_ascii_digit()
+                        && match_cjk_date_components(bytes, i).0 > 0
+                    {
+                        break;
+                    }
                     let (next_cls, step) = classify_char_script(text, bytes, i, alpha_num);
                     if next_cls != ScriptClass::HanBlock {
                         break;
