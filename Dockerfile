@@ -129,5 +129,5 @@ COPY --from=builder /opt/pg_ext/lib/ /usr/lib/postgresql/${PG_MAJOR}/lib/
 COPY --from=builder /opt/pg_ext/extension/ /usr/share/postgresql/${PG_MAJOR}/extension/
 LABEL org.opencontainers.image.title="pg_gse" \
       org.opencontainers.image.description="Native Rust GSE Chinese/multilingual tokenizer for PostgreSQL with real-time zero-reconnect custom dictionary sync" \
-      org.opencontainers.image.source="https://github.com/smoothdvd/pg_gse" \
+      org.opencontainers.image.source="https://github.com/lingguang-ai/pg_gse" \
       org.opencontainers.image.licenses="PostgreSQL"

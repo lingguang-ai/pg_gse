@@ -208,8 +208,8 @@ SELECT 'korean_josa_stem_ok=' || (
 )::text;
 
 SELECT 'url_and_email_ok=' || (
-    'https://github.com/smoothdvd/pg_gse' = ANY(gse_cut('访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com 获取帮助。'))
-    AND 'dev@example.com' = ANY(gse_cut('访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com 获取帮助。'))
+    'https://github.com/lingguang-ai/pg_gse' = ANY(gse_cut('访问 https://github.com/lingguang-ai/pg_gse 或 dev@example.com 获取帮助。'))
+    AND 'dev@example.com' = ANY(gse_cut('访问 https://github.com/lingguang-ai/pg_gse 或 dev@example.com 获取帮助。'))
 )::text;
 
 SET pg_gse.clause_cache = off;
