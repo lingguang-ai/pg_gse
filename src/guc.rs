@@ -25,6 +25,10 @@ pub enum GseModeGuc {
     All,
     #[name = c"hmm"]
     Hmm,
+    #[name = c"smart"]
+    Smart,
+    #[name = c"crf"]
+    Crf,
 }
 
 impl From<GseModeGuc> for CutMode {
@@ -36,6 +40,7 @@ impl From<GseModeGuc> for CutMode {
             GseModeGuc::Search => CutMode::Search,
             GseModeGuc::All => CutMode::All,
             GseModeGuc::Hmm => CutMode::Hmm,
+            GseModeGuc::Smart | GseModeGuc::Crf => CutMode::Smart,
         }
     }
 }
@@ -81,7 +86,7 @@ pub static GUC_CLAUSE_CACHE: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub fn register_gucs() {
     GucRegistry::define_enum_guc(
         c"pg_gse.mode",
-        c"Default GSE segmentation mode (precise, dag, search, all, hmm).",
+        c"Default GSE segmentation mode (precise, dag, search, all, hmm, smart, crf).",
         c"Controls the default mode used by the gse text-search parser and gse_tokenize(text).",
         &GUC_MODE,
         GucContext::Userset,
@@ -258,6 +263,7 @@ pub fn set_mode_guc(mode: CutMode) {
         CutMode::Search => c"search",
         CutMode::All => c"all",
         CutMode::Hmm => c"hmm",
+        CutMode::Smart => c"smart",
     };
     unsafe {
         pg_sys::SetConfigOption(

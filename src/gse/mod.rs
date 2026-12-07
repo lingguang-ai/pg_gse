@@ -8,8 +8,11 @@
 //! - Shared read-only OS memory pages across all PostgreSQL connections
 //! - Multilingual CJK support: Simplified & Traditional Chinese, Japanese, Korean, English/Tech
 
+pub mod crf;
+pub mod crf_features;
 pub mod dag;
 pub mod dat;
+pub mod discover;
 pub mod hmm;
 pub mod keywords;
 pub mod pos;
@@ -21,8 +24,10 @@ use std::cell::RefCell;
 
 use once_cell::sync::Lazy;
 
+pub use crf::{CrfModel, CrfScratch};
 pub use dag::{CutMode, PosSpan, SegmenterScratch, TokenKind, TokenSpan};
 pub use dat::{BaseDict, CustomDictOverlay, DictView, FoundWord};
+pub use discover::{discover_new_words, DiscoverConfig, DiscoveredWord};
 pub use hmm::HmmModel;
 pub use keywords::{extract_tags_textrank, extract_tags_tfidf, IdfTable};
 pub use pos::PosModel;
@@ -47,6 +52,7 @@ static POS_MODEL_RAW: &[u8] = include_aligned!("/pos_model.bin");
 static IDF_TABLE_RAW: &[u8] = include_aligned!("/idf_table.bin");
 static STOP_WORDS_RAW: &[u8] = include_aligned!("/stop_words.bin");
 static T2S_TABLE_RAW: &[u8] = include_aligned!("/t2s.bin");
+static CRF_MODEL_RAW: &[u8] = include_aligned!("/crf_model.bin");
 
 pub static BASE_DICT: Lazy<BaseDict> = Lazy::new(|| BaseDict::from_aligned_bytes(BASE_DICT_RAW));
 pub static HMM_MODEL: Lazy<HmmModel> = Lazy::new(|| HmmModel::from_aligned_bytes(HMM_MODEL_RAW));
@@ -55,6 +61,7 @@ pub static IDF_TABLE: Lazy<IdfTable> = Lazy::new(|| IdfTable::from_aligned_bytes
 pub static BASE_STOP_WORDS: Lazy<BaseStopWords> =
     Lazy::new(|| BaseStopWords::from_aligned_bytes(STOP_WORDS_RAW));
 pub static T2S_TABLE: Lazy<T2sTable> = Lazy::new(|| T2sTable::from_aligned_bytes(T2S_TABLE_RAW));
+pub static CRF_MODEL: Lazy<CrfModel> = Lazy::new(|| CrfModel::from_aligned_bytes(CRF_MODEL_RAW));
 
 thread_local! {
     static SCRATCH: RefCell<SegmenterScratch> = RefCell::new(SegmenterScratch::default());
@@ -128,6 +135,7 @@ impl GseEngine {
             dag::segment_into(
                 &dict,
                 &HMM_MODEL,
+                &CRF_MODEL,
                 &T2S_TABLE,
                 text,
                 mode,
@@ -188,6 +196,7 @@ impl GseEngine {
         let spans = self.cut_spans(text, mode, use_hmm, alpha_num, !trim_non_words);
         spans
             .into_iter()
+            .filter(|sp| !(mode == CutMode::Smart && sp.kind == TokenKind::Subword))
             .map(|sp| sp.as_str(text).to_string())
             .collect()
     }

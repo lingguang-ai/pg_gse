@@ -122,6 +122,7 @@ pub fn extract_tags_tfidf(
         segment_into(
             dict,
             hmm,
+            &crate::gse::CRF_MODEL,
             t2s,
             text,
             CutMode::Precise,

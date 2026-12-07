@@ -275,6 +275,12 @@ fn gse_start_all(buf: Internal, len: i32) -> Internal {
     start_with_mode(buf, len, Some(CutMode::All))
 }
 
+/// START for fixed-mode `gse_smart` parser (always `CutMode::Smart`, Linear Structured Perceptron + quotes).
+#[pg_extern(immutable, parallel_safe)]
+fn gse_start_smart(buf: Internal, len: i32) -> Internal {
+    start_with_mode(buf, len, Some(CutMode::Smart))
+}
+
 /// GETTOKEN: zero-copy pointer handoff directly into `ParserInput`.
 #[pg_extern(immutable, parallel_safe)]
 fn gse_gettoken(mut state: Internal, mut t: Internal, mut tlen: Internal) -> Internal {

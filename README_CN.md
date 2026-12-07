@@ -124,6 +124,22 @@ SELECT gse_cut('新一代向量数据库与量子计算器');
 SELECT * FROM gse_dict_status();
 ```
 
+### 无监督新词发现与 Smart/CRF 高精度模式
+
+```sql
+-- 1) 无监督新词发现（PMI + 左右信息熵）：直接扫描库内语料挖掘行业新词，
+--    auto_add => true 自动写入 pg_gse_custom_word 并实时同步到所有连接池！
+SELECT * FROM gse_discover_words('SELECT content FROM articles', 3, 2.0, 0.8, 6, 50, true);
+
+-- 2) Smart / CRF 高精度模式（512 KB 零拷贝 .rodata 结构化感知器 + 引号短语提取，~50 MB/s）
+SELECT gse_cut_smart('南京市长江大桥');
+-- => {南京市,长江大桥}
+SELECT gse_cut_smart('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。');
+-- => {12月2日,市场监管总局,发布会,点名,平台经济,三类,新型,垄断,风险,算法,共谋,全网最低价,扼杀式收购}
+SET pg_gse.mode = 'crf';  -- 或使用固定配置 gse_chinese_smart
+SELECT to_tsvector('gse_chinese_smart', '依据《反垄断法》整治“全网最低价”与扼杀式收购');
+```
+
 完整 SQL API 文档、GUC 参数说明与架构详解请参阅 [README.md](README.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 开源协议

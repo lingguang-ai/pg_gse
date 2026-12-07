@@ -232,4 +232,68 @@ SELECT 'cjk_date_and_tfidf_ok=' || (
         WHERE word IN ('12', '12月2日')
     )
 )::text;
+
+-- 18) Linear Structured Perceptron / CRF Smart Mode + Quoted-Term Extraction
+SELECT 'smart_ambiguity_ok=' || (
+    gse_cut_smart('南京市长江大桥') = ARRAY['南京市', '长江大桥']
+    AND gse_cut_smart('研究生命的起源') = ARRAY['研究', '生命', '的', '起源']
+    AND gse_cut_smart('结婚的和尚未结婚的') = ARRAY['结婚', '的', '和', '尚未', '结婚', '的']
+    AND '乒乓球' = ANY(gse_cut_smart('乒乓球拍卖会现场'))
+    AND '拍卖' = ANY(gse_cut_smart('乒乓球拍卖会现场'))
+    AND '乒乓球拍' = ANY(gse_cut_smart('这副乒乓球拍卖完了'))
+)::text;
+
+SELECT 'smart_oov_and_quotes_ok=' || (
+    '市场监管总局' = ANY(gse_cut_smart('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。'))
+    AND '全网最低价' = ANY(gse_cut_smart('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。'))
+    AND '扼杀式收购' = ANY(gse_cut_smart('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。'))
+    AND '反垄断法' = ANY(gse_cut_smart('依据《反垄断法》和「向量检索」规范'))
+    AND '向量检索' = ANY(gse_cut_smart('依据《反垄断法》和「向量检索」规范'))
+)::text;
+
+SELECT 'smart_config_and_crf_alias_ok=' || (
+    (to_tsvector('gse_chinese_smart', '12月2日，市场监管总局点名“全网最低价”与扼杀式收购')
+     @@ to_tsquery('gse_chinese_smart', '市场监管总局 & 全网最低价 & 扼杀式收购'))
+    AND (ts_headline('gse_chinese_smart', '点名“全网最低价”条款', to_tsquery('gse_chinese_smart', '全网最低价'))
+         = '点名“<b>全网最低价</b>”条款')
+    AND ((SELECT array_agg(token ORDER BY byte_offset) FROM gse_tokenize('南京市长江大桥', 'crf'))
+         = ARRAY['南京市', '长江大桥'])
+)::text;
+
+SET pg_gse.mode = 'smart';
+SELECT 'guc_mode_smart_ok=' || (
+    gse_get_mode() = 'smart'
+    AND to_tsvector('gse_chinese', '南京市长江大桥') @@ to_tsquery('simple', '长江大桥')
+)::text;
+SET pg_gse.mode = 'crf';
+SELECT 'guc_mode_crf_ok=' || (
+    gse_get_mode() = 'smart'
+    AND to_tsvector('gse_chinese', '南京市长江大桥') @@ to_tsquery('simple', '长江大桥')
+)::text;
+RESET pg_gse.mode;
+
+-- 19) Unsupervised New-Word Discovery (PMI + Left/Right Branching Entropy)
+DROP TABLE IF EXISTS pg_gse_discover_test;
+CREATE TABLE pg_gse_discover_test (content text);
+INSERT INTO pg_gse_discover_test (content) VALUES
+  ('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。'),
+  ('专家指出，平台经济领域的算法共谋行为隐蔽性强，监管部门正在研究应对方案。'),
+  ('本次通报中，市场监管总局强调严厉打击全网最低价条款和滥用市场支配地位。'),
+  ('针对大型科技企业的扼杀式收购，多国反垄断机构已建立联合审查机制。'),
+  ('业内认为，治理算法共谋需要技术审查与合规指引双管齐下。'),
+  ('最新报告显示，平台经济合规建设已成为互联网企业核心议题。'),
+  ('多位学者在论坛讨论市场监管总局近期发布的反垄断指南。'),
+  ('电商平台强制要求商家签署全网最低价协议可能构成纵向垄断。'),
+  ('近年来，关于扼杀式收购的法律界定和执法案例持续增加。'),
+  ('新闻速递：市场监管总局就平台经济健康发展召开专题座谈会。'),
+  ('调研发现，利用动态定价模型实施算法共谋的风险正在上升。'),
+  ('消费者权益组织呼吁全面清理不合理的全网最低价限制。'),
+  ('风险投资界高度关注反垄断执法对扼杀式收购的审查标准。');
+
+SELECT 'discover_words_ok=' || (
+    (SELECT count(*) FROM gse_discover_words('SELECT content FROM pg_gse_discover_test', 3, 1.5, 0.7, 6, 20, false)
+     WHERE word IN ('市场监管总局', '平台经济', '算法共谋', '全网最低价', '扼杀式收购')
+       AND NOT added) = 5
+)::text;
+DROP TABLE pg_gse_discover_test;
 RESET ALL;

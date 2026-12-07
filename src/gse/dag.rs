@@ -7,6 +7,7 @@
 //! - URL, email, version, and `AlphaNum` compound preservation
 //! - Optional 4,096-slot L2 direct-mapped hot clause cache (zero allocation on hit)
 
+use crate::gse::crf::{run_crf_with_dag, CrfModel, CrfScratch};
 use crate::gse::dat::DictView;
 use crate::gse::hmm::{is_hmm_han, HmmModel, HmmScratch};
 use crate::gse::pos::{classify_non_dict_pos, PosModel, PosScratch};
@@ -28,6 +29,8 @@ pub enum CutMode {
     All,
     /// Pure HMM Viterbi segmentation (`go-ego/gse` `HMMCut`).
     Hmm,
+    /// Linear Structured Perceptron / CRF precision mode + quoted-term extraction.
+    Smart,
 }
 
 impl CutMode {
@@ -38,6 +41,7 @@ impl CutMode {
             "search" | "searching" | "cutsearch" | "cut_search" => Self::Search,
             "all" | "full" | "cutall" | "cut_all" => Self::All,
             "hmm" | "cuthmm" | "cut_hmm" | "hmmcut" => Self::Hmm,
+            "smart" | "crf" | "perceptron" => Self::Smart,
             _ => return None,
         })
     }
@@ -49,6 +53,7 @@ impl CutMode {
             Self::Search => "search",
             Self::All => "all",
             Self::Hmm => "hmm",
+            Self::Smart => "smart",
         }
     }
 }
@@ -253,9 +258,10 @@ impl ClauseCache {
 pub struct SegmenterScratch {
     char_offsets: Vec<usize>,
     route_prob: Vec<f32>,
-    route_next: Vec<u32>,
+    pub(crate) route_next: Vec<u32>,
     pub hmm: HmmScratch,
     pub pos: PosScratch,
+    pub crf: CrfScratch,
     temp_spans: Vec<TokenSpan>,
     t2s_buf: String,
     pub clause_cache: ClauseCache,
@@ -482,6 +488,57 @@ pub(crate) fn match_cjk_date_components(
     empty
 }
 
+/// Match a short CJK quoted term (`“...”`, `‘...’`, `「...」`, `『...』`, `《...》`) containing
+/// `2..=8` CJK/ASCII-alphanumeric characters with no inner punctuation or spaces.
+///
+/// Returns `(open_len, inner_end, total_len)` on match, or `(0, 0, 0)`.
+#[inline]
+fn match_quoted_cjk_term(text: &str, bytes: &[u8], i: usize) -> (usize, usize, usize) {
+    let rest = &bytes[i..];
+    if rest.len() < 9 {
+        return (0, 0, 0);
+    }
+    let close_pat: &[u8] = if rest.starts_with("“".as_bytes()) {
+        "”".as_bytes()
+    } else if rest.starts_with("‘".as_bytes()) {
+        "’".as_bytes()
+    } else if rest.starts_with("「".as_bytes()) {
+        "」".as_bytes()
+    } else if rest.starts_with("『".as_bytes()) {
+        "』".as_bytes()
+    } else if rest.starts_with("《".as_bytes()) {
+        "》".as_bytes()
+    } else {
+        return (0, 0, 0);
+    };
+    let open_len = 3usize;
+    let close_len = close_pat.len();
+    let mut pos = i + open_len;
+    let mut n_chars = 0usize;
+    let mut has_cjk = false;
+
+    while pos < bytes.len() {
+        if bytes[pos..].starts_with(close_pat) {
+            if (2..=8).contains(&n_chars) && has_cjk {
+                return (open_len, pos, (pos - i) + close_len);
+            }
+            return (0, 0, 0);
+        }
+        let ch = text[pos..].chars().next().unwrap();
+        if is_han(ch) {
+            has_cjk = true;
+        } else if !ch.is_ascii_alphanumeric() {
+            return (0, 0, 0);
+        }
+        n_chars += 1;
+        if n_chars > 8 {
+            return (0, 0, 0);
+        }
+        pos += ch.len_utf8();
+    }
+    (0, 0, 0)
+}
+
 /// Detect `http://...` or `https://...` URL starting at `bytes[i..]`.
 #[inline]
 fn match_url_len(bytes: &[u8], i: usize) -> usize {
@@ -579,6 +636,7 @@ fn classify_char_script(
 pub fn segment_into(
     dict: &DictView<'_>,
     hmm: &HmmModel,
+    crf: &CrfModel,
     t2s: &T2sTable,
     text: &str,
     mode: CutMode,
@@ -602,10 +660,12 @@ pub fn segment_into(
             segment_multilingual_blocks(
                 dict,
                 hmm,
+                crf,
                 t2s,
                 text,
                 use_hmm,
                 true,
+                false,
                 false,
                 alpha_num,
                 include_non_words,
@@ -618,11 +678,13 @@ pub fn segment_into(
             segment_multilingual_blocks(
                 dict,
                 hmm,
+                crf,
                 t2s,
                 text,
                 false,
                 false,
                 true,
+                false,
                 alpha_num,
                 include_non_words,
                 false,
@@ -634,8 +696,10 @@ pub fn segment_into(
             segment_multilingual_blocks(
                 dict,
                 hmm,
+                crf,
                 t2s,
                 text,
+                false,
                 false,
                 false,
                 false,
@@ -650,11 +714,31 @@ pub fn segment_into(
             segment_multilingual_blocks(
                 dict,
                 hmm,
+                crf,
                 t2s,
                 text,
                 use_hmm,
                 false,
                 false,
+                false,
+                alpha_num,
+                include_non_words,
+                use_cache,
+                scratch,
+                out,
+            );
+        }
+        CutMode::Smart => {
+            segment_multilingual_blocks(
+                dict,
+                hmm,
+                crf,
+                t2s,
+                text,
+                use_hmm,
+                false,
+                false,
+                true,
                 alpha_num,
                 include_non_words,
                 use_cache,
@@ -843,11 +927,13 @@ fn emit_hiragana_run(block: &str, base_byte: usize, out: &mut Vec<TokenSpan>) {
 fn segment_multilingual_blocks(
     dict: &DictView<'_>,
     hmm: &HmmModel,
+    crf: &CrfModel,
     t2s: &T2sTable,
     text: &str,
     use_hmm: bool,
     cut_search: bool,
     cut_all: bool,
+    use_crf: bool,
     alpha_num: bool,
     include_non_words: bool,
     use_cache: bool,
@@ -859,10 +945,86 @@ fn segment_multilingual_blocks(
     let mut i = 0usize;
     let cache_flags: u8 = (if use_hmm { 1 } else { 0 })
         | (if alpha_num { 2 } else { 0 })
-        | (if cut_search { 4 } else { 0 });
+        | (if cut_search { 4 } else { 0 })
+        | (if use_crf { 8 } else { 0 });
     let dict_gen = dict.overlay.generation;
 
     while i < len {
+        // Quoted short CJK term extraction in Smart/CRF mode (`“全网最低价”`, `《反垄断法》`, `「向量检索」`).
+        if use_crf && (bytes[i] == 0xE2 || bytes[i] == 0xE3) {
+            let (open_len, inner_end, total_len) = match_quoted_cjk_term(text, bytes, i);
+            if total_len > 0 {
+                let inner_start = i + open_len;
+                let inner = &text[inner_start..inner_end];
+                if include_non_words {
+                    out.push(TokenSpan {
+                        start: i as u32,
+                        end: inner_start as u32,
+                        kind: TokenKind::Punct,
+                    });
+                }
+                // Emit inner constituent subwords (respecting T2S & `use_hmm`, for unquoted
+                // query recall in tsvector/BM25; deduplicated by `gse_headline` and omitted
+                // from `gse_cut_smart()` and `gse_tokenize(..., 'smart')`).
+                let mut tmp = std::mem::take(&mut scratch.temp_spans);
+                tmp.clear();
+                if t2s.has_traditional(inner) {
+                    let mut t2s_buf = std::mem::take(&mut scratch.t2s_buf);
+                    t2s.convert_into(inner, &mut t2s_buf);
+                    if use_hmm {
+                        cut_block_dag_hmm_fast(
+                            dict,
+                            hmm,
+                            &t2s_buf,
+                            inner_start,
+                            false,
+                            scratch,
+                            &mut tmp,
+                        );
+                    } else {
+                        cut_block_dag_no_hmm_fast(
+                            dict,
+                            &t2s_buf,
+                            inner_start,
+                            false,
+                            scratch,
+                            &mut tmp,
+                        );
+                    }
+                    scratch.t2s_buf = t2s_buf;
+                } else if use_hmm {
+                    cut_block_dag_hmm_fast(dict, hmm, inner, inner_start, false, scratch, &mut tmp);
+                } else {
+                    cut_block_dag_no_hmm_fast(dict, inner, inner_start, false, scratch, &mut tmp);
+                }
+                if tmp.len() > 1 {
+                    for sp in &tmp {
+                        out.push(TokenSpan {
+                            start: sp.start,
+                            end: sp.end,
+                            kind: TokenKind::Subword,
+                        });
+                    }
+                }
+                scratch.temp_spans = tmp;
+
+                out.push(TokenSpan {
+                    start: inner_start as u32,
+                    end: inner_end as u32,
+                    kind: TokenKind::Word,
+                });
+                if include_non_words {
+                    out.push(TokenSpan {
+                        start: inner_end as u32,
+                        end: (i + total_len) as u32,
+                        kind: TokenKind::Punct,
+                    });
+                }
+                i += total_len;
+                continue;
+            }
+        }
+
         // Fast check for http:// or https:// URLs.
         if bytes[i] == b'h' {
             let url_len = match_url_len(bytes, i);
@@ -1044,6 +1206,9 @@ fn segment_multilingual_blocks(
                     t2s.convert_into(block, &mut t2s_buf);
                     if cut_all {
                         cut_block_all(dict, &t2s_buf, block_start, scratch, target_vec);
+                    } else if use_crf {
+                        build_dag_and_route_inner(dict, &t2s_buf, scratch, char_offsets_ready);
+                        run_crf_with_dag(dict, crf, &t2s_buf, block_start, scratch, target_vec);
                     } else if use_hmm {
                         cut_block_dag_hmm_fast(
                             dict,
@@ -1084,6 +1249,9 @@ fn segment_multilingual_blocks(
                 } else {
                     if cut_all {
                         cut_block_all(dict, block, block_start, scratch, target_vec);
+                    } else if use_crf {
+                        build_dag_and_route_inner(dict, block, scratch, char_offsets_ready);
+                        run_crf_with_dag(dict, crf, block, block_start, scratch, target_vec);
                     } else if use_hmm {
                         cut_block_dag_hmm_fast(
                             dict,
@@ -1835,6 +2003,7 @@ pub fn suggest_freq(
     segment_into(
         dict,
         hmm,
+        &crate::gse::CRF_MODEL,
         t2s,
         word,
         CutMode::DagNoHmm,

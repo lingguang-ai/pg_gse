@@ -23,6 +23,7 @@ binary blobs embedded directly in `.rodata` via `include_bytes!`:
 | `pos_model.bin` | `posseg.txt.gz` (64 tags × 4 BMES) | CSR sparse transitions + direct-indexed BMP per-char `(state, emit_prob)` slices | **0 bytes** |
 | `idf_table.bin` | `idf.txt.gz` (270,131 terms) | Pure-leaf Static Double-Array Trie + `[f32]` weights | **0 bytes** |
 | `stop_words.bin` | `stop_words.txt` | Pure-leaf Static Double-Array Trie | **0 bytes** |
+| `crf_model.bin` | `crf_train.txt` + `base_dict` | 65,536-bucket (`512 KB`, L2 resident) `i16` Averaged Structured Perceptron + `4×4` BMES transition matrix (`Smart`/`CRF` mode) | **0 bytes** |
 
 Because `.rodata` is mapped read-only by the OS dynamic loader, **100 or 1,000
 PostgreSQL backends share the exact same physical RAM pages**.

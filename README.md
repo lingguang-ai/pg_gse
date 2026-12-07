@@ -203,12 +203,21 @@ SELECT * FROM gse_dict_status();
 SELECT * FROM gse_tokenize('我爱自然语言处理', 'precise');
 SELECT * FROM gse_tokenize_full('我爱自然语言处理', 'search');
 
--- All 5 GSE cut modes
+-- All GSE cut modes (including Smart/CRF Linear Structured Perceptron + Quoted-Term Extraction)
 SELECT gse_cut('我用Rust和C++开发4S店系统3.14.');
 SELECT gse_cut_search('自然语言处理是人工智能的重要方向');
+SELECT gse_cut_smart('12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。');
+-- => {12月2日,市场监管总局,发布会,点名,平台经济,三类,新型,垄断,风险,算法,共谋,全网最低价,扼杀式收购}
+SELECT gse_cut_smart('南京市长江大桥');                       -- => {南京市,长江大桥}
 SELECT gse_cut_all('我爱自然语言处理');
 SELECT gse_cut_hmm('小明硕士毕业于中国科学院计算所');
 SELECT gse_cut_stop('自然语言处理是人工智能的重要方向');
+
+-- Unsupervised corpus new-word discovery (PMI + Left/Right Branching Entropy)
+-- Pass auto_add => true to insert discovered domain terms into pg_gse_custom_word
+-- (instantly synced across all pooled connections with zero reconnects!)
+SELECT * FROM gse_discover_words('SELECT content FROM articles', 3, 2.0, 0.8, 6, 50, false);
+SELECT * FROM gse_discover_words('SELECT content FROM articles', 3, 2.0, 0.8, 6, 50, true);
 
 -- POS tagging & POS trimming
 SELECT * FROM gse_pos('自然语言处理是人工智能的重要方向');
@@ -246,13 +255,14 @@ SELECT gse_suggest_freq('台中');
 | `gse_chinese` | Follows `pg_gse.mode` (default `search`) | General full-text search & BM25 |
 | `gse_chinese_search` | Fixed `CutSearch` | High-recall BM25 / GIN indexing |
 | `gse_chinese_precise` | Fixed `CutPrecise` | Exact-match indexing or queries |
+| `gse_chinese_smart` | Fixed `Smart` / `CRF` (Linear Structured Perceptron + quotes) | Contextual disambiguation (`南京市长江大桥`), OOV compounds & quoted phrases (~50 MB/s CPU) |
 | `gse_chinese_all` | Fixed `CutAll` | Exhaustive substring recall |
 
 All GUCs are `USERSET` and obey `SET`, `SET LOCAL`, `RESET ALL`, and `DISCARD ALL`:
 
 | GUC | Default | Description |
 |---|---|---|
-| `pg_gse.mode` | `search` | Default cut mode (`precise`, `dag`, `search`, `all`, `hmm`) |
+| `pg_gse.mode` | `search` | Default cut mode (`precise`, `dag`, `search`, `all`, `hmm`, `smart`, `crf`) |
 | `pg_gse.hmm` | `on` | Enable BMES HMM Viterbi for OOV CJK words |
 | `pg_gse.enable_stop_words` | `off` | Mark stop words as unmapped `stopword` lexemes |
 | `pg_gse.filter_punct` | `on` | Mark punctuation as unmapped `punct` lexemes |

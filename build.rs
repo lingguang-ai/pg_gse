@@ -14,6 +14,10 @@
 //! - `idf_table.bin`: Static Double-Array Trie + IDF weights for TF-IDF extraction
 //! - `stop_words.bin`: Static Double-Array Trie of built-in Chinese & English stop words
 //! - `t2s.bin`: 2.6 KB L1 bitset + 42 KB direct-indexed Traditional -> Simplified BMP table
+//! - `crf_model.bin`: 512 KB zero-copy `.rodata` Linear Structured Perceptron (`Smart`/`CRF` mode)
+
+#[path = "src/gse/crf_features.rs"]
+mod crf_features;
 
 use std::env;
 use std::fs::{self, File};
@@ -36,6 +40,7 @@ fn main() {
     let data_dir = manifest_dir.join("data");
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/gse/crf_features.rs");
     for f in [
         "dict.txt.gz",
         "hmm.model.gz",
@@ -43,11 +48,12 @@ fn main() {
         "idf.txt.gz",
         "stop_words.txt",
         "t2s.txt",
+        "crf_train.txt",
     ] {
         println!("cargo:rerun-if-changed={}", data_dir.join(f).display());
     }
 
-    build_base_dict(
+    let (base_word_lp, base_log_total) = build_base_dict(
         &data_dir.join("dict.txt.gz"),
         &out_dir.join("base_dict.bin"),
     );
@@ -65,6 +71,12 @@ fn main() {
         &out_dir.join("stop_words.bin"),
     );
     build_t2s_table(&data_dir.join("t2s.txt"), &out_dir.join("t2s.bin"));
+    build_crf_model(
+        &data_dir.join("crf_train.txt"),
+        &base_word_lp,
+        base_log_total,
+        &out_dir.join("crf_model.bin"),
+    );
 }
 
 /* ========================================================================== *
@@ -328,7 +340,7 @@ fn bigram_hash(key: u32) -> usize {
  * 1. 3-Tier Hyper-Speed Base Dictionary -> base_dict.bin (v3)
  * ========================================================================== */
 
-fn build_base_dict(in_path: &Path, out_path: &Path) {
+fn build_base_dict(in_path: &Path, out_path: &Path) -> (FxHashMap<String, f32>, f32) {
     let reader = open_gzip_reader(in_path);
     let mut pos_map: FxHashMap<String, u16> = FxHashMap::default();
     let mut pos_list: Vec<String> = Vec::new();
@@ -610,6 +622,15 @@ fn build_base_dict(in_path: &Path, out_path: &Path) {
         write_u16(&mut w, &mut written, 0);
     }
     w.flush().unwrap();
+
+    let mut word_lp: FxHashMap<String, f32> =
+        FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    for (idx, (word, freq, _)) in entries.into_iter().enumerate() {
+        if freq > 0 {
+            word_lp.insert(word, log_probs[idx]);
+        }
+    }
+    (word_lp, log_total as f32)
 }
 
 /* ========================================================================== *
@@ -1089,4 +1110,321 @@ fn build_t2s_table(in_path: &Path, out_path: &Path) {
         write_u16(&mut w, &mut written, mapped);
     }
     w.flush().unwrap();
+}
+
+/* ========================================================================== *
+ * 7. Linear Structured Perceptron / CRF Model -> crf_model.bin (512 KB .rodata)
+ * ========================================================================== */
+
+fn build_crf_model(
+    train_path: &Path,
+    word_lp: &FxHashMap<String, f32>,
+    log_total: f32,
+    out_path: &Path,
+) {
+    use crf_features::{
+        char_affix_class, extract_char_features, feature_bucket, CRF_BUCKETS, INVALID_TRANS,
+        STATE_B, STATE_E, STATE_M, STATE_S, VALID_TRANS,
+    };
+
+    let mut content = String::new();
+    File::open(train_path)
+        .expect("open crf_train.txt")
+        .read_to_string(&mut content)
+        .expect("read crf_train.txt");
+
+    struct TrainSample {
+        chars: Vec<u32>,
+        dag_tags: Vec<u8>,
+        dict_bmes: Vec<u8>,
+        affix_cls: Vec<u8>,
+        gold: Vec<u8>,
+    }
+
+    let fallback_lp = -log_total;
+    let mut samples: Vec<TrainSample> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut raw = String::new();
+        let mut gold: Vec<u8> = Vec::new();
+        for tok in &tokens {
+            let tc: Vec<char> = tok.chars().collect();
+            raw.push_str(tok);
+            if tc.len() == 1 {
+                gold.push(STATE_S as u8);
+            } else {
+                gold.push(STATE_B as u8);
+                for _ in 1..(tc.len() - 1) {
+                    gold.push(STATE_M as u8);
+                }
+                gold.push(STATE_E as u8);
+            }
+        }
+
+        let char_offsets: Vec<usize> = raw
+            .char_indices()
+            .map(|(o, _)| o)
+            .chain(std::iter::once(raw.len()))
+            .collect();
+        let chars: Vec<u32> = raw.chars().map(|c| c as u32).collect();
+        let n = chars.len();
+        if n < 2 {
+            continue;
+        }
+        let affix_cls: Vec<u8> = chars.iter().map(|&cp| char_affix_class(cp)).collect();
+
+        // Exact reverse DP DAG using the same base_dict word log-probabilities.
+        let mut route_prob = vec![0.0f32; n + 1];
+        let mut route_next = vec![n; n + 1];
+        let mut dict_bmes = vec![0u8; n];
+
+        for i in 0..n {
+            let max_j = (i + 8).min(n);
+            for j in (i + 1)..=max_j {
+                let slice = &raw[char_offsets[i]..char_offsets[j]];
+                if word_lp.contains_key(slice) {
+                    let clen = j - i;
+                    if clen == 1 {
+                        dict_bmes[i] |= 1 << STATE_S;
+                    } else {
+                        dict_bmes[i] |= 1 << STATE_B;
+                        for bm in dict_bmes.iter_mut().take(j - 1).skip(i + 1) {
+                            *bm |= 1 << STATE_M;
+                        }
+                        dict_bmes[j - 1] |= 1 << STATE_E;
+                    }
+                }
+            }
+        }
+
+        for k in (0..n).rev() {
+            let mut best_p = f32::NEG_INFINITY;
+            let mut best_j = k + 1;
+            let mut saw_single = false;
+            let max_j = (k + 8).min(n);
+            for j in (k + 1)..=max_j {
+                let slice = &raw[char_offsets[k]..char_offsets[j]];
+                if let Some(&lp) = word_lp.get(slice) {
+                    if j == k + 1 {
+                        saw_single = true;
+                    }
+                    let cand = lp + route_prob[j];
+                    if cand > best_p || (cand == best_p && j > best_j) {
+                        best_p = cand;
+                        best_j = j;
+                    }
+                }
+            }
+            if !saw_single {
+                let cand = fallback_lp + route_prob[k + 1];
+                if cand > best_p || (cand == best_p && k + 1 > best_j) {
+                    best_p = cand;
+                    best_j = k + 1;
+                }
+            }
+            route_prob[k] = best_p;
+            route_next[k] = best_j;
+        }
+
+        let mut dag_tags = vec![STATE_S as u8; n];
+        let mut x = 0usize;
+        while x < n {
+            let y = route_next[x];
+            let clen = y - x;
+            if clen == 1 {
+                dag_tags[x] = STATE_S as u8;
+            } else {
+                dag_tags[x] = STATE_B as u8;
+                for dt in dag_tags.iter_mut().take(y - 1).skip(x + 1) {
+                    *dt = STATE_M as u8;
+                }
+                dag_tags[y - 1] = STATE_E as u8;
+            }
+            x = y;
+        }
+
+        samples.push(TrainSample {
+            chars,
+            dag_tags,
+            dict_bmes,
+            affix_cls,
+            gold,
+        });
+    }
+
+    // Averaged Structured Perceptron in the exact 65,536-bucket hashed weight space.
+    let mut w = vec![[0.0f64; 4]; CRF_BUCKETS];
+    let mut w_sum = vec![[0.0f64; 4]; CRF_BUCKETS];
+    let mut trans = [[0.0f64; 4]; 4];
+    let mut trans_sum = [[0.0f64; 4]; 4];
+
+    // Modest positive prior on F0 (`dag_tags[t] == s`) so ordinary unseen text smoothly
+    // inherits the 349,045-word 4-tier DAG unless context/morphology overrides it.
+    for s in [STATE_B, STATE_M, STATE_E, STATE_S] {
+        let bk = feature_bucket(0, s as u64, 0, 0);
+        w[bk][s] = 3.5;
+    }
+
+    let epochs = 18usize;
+    let mut step = 0u64;
+    for _ in 0..epochs {
+        for smp in &samples {
+            step += 1;
+            let n = smp.chars.len();
+
+            // Precompute features for this sample.
+            let feats_all: Vec<[usize; crf_features::NUM_FEATURES]> = (0..n)
+                .map(|t| {
+                    extract_char_features(
+                        &smp.chars,
+                        &smp.dag_tags,
+                        &smp.dict_bmes,
+                        &smp.affix_cls,
+                        t,
+                    )
+                })
+                .collect();
+
+            // Viterbi decode with current weights.
+            let mut prev_dp = [f64::NEG_INFINITY; 4];
+            let mut backptr = vec![[0u8; 4]; n];
+            {
+                let mut emit = [0.0f64; 4];
+                for &bk in &feats_all[0] {
+                    for s in 0..4 {
+                        emit[s] += w[bk][s];
+                    }
+                }
+                prev_dp[STATE_B] = emit[STATE_B];
+                prev_dp[STATE_S] = emit[STATE_S];
+            }
+            for t in 1..n {
+                let mut emit = [0.0f64; 4];
+                for &bk in &feats_all[t] {
+                    for s in 0..4 {
+                        emit[s] += w[bk][s];
+                    }
+                }
+                let mut curr_dp = [f64::NEG_INFINITY; 4];
+                for curr in 0..4 {
+                    let mut best = f64::NEG_INFINITY;
+                    let mut bp = 0u8;
+                    for prev in 0..4 {
+                        if !VALID_TRANS[prev][curr] || !prev_dp[prev].is_finite() {
+                            continue;
+                        }
+                        let cand = prev_dp[prev] + trans[prev][curr] + emit[curr];
+                        if cand > best {
+                            best = cand;
+                            bp = prev as u8;
+                        }
+                    }
+                    curr_dp[curr] = best;
+                    backptr[t][curr] = bp;
+                }
+                prev_dp = curr_dp;
+            }
+
+            let mut pred = vec![STATE_S as u8; n];
+            let mut cur = if prev_dp[STATE_E] >= prev_dp[STATE_S] {
+                STATE_E as u8
+            } else {
+                STATE_S as u8
+            };
+            pred[n - 1] = cur;
+            for t in (1..n).rev() {
+                cur = backptr[t][cur as usize];
+                pred[t - 1] = cur;
+            }
+
+            if pred != smp.gold {
+                for t in 0..n {
+                    let g = smp.gold[t] as usize;
+                    let p = pred[t] as usize;
+                    if g != p {
+                        for &bk in &feats_all[t] {
+                            w[bk][g] += 1.0;
+                            w[bk][p] -= 1.0;
+                        }
+                    }
+                    if t > 0 {
+                        let gp = smp.gold[t - 1] as usize;
+                        let pp = pred[t - 1] as usize;
+                        if gp != pp || g != p {
+                            trans[gp][g] += 0.5;
+                            trans[pp][p] -= 0.5;
+                        }
+                    }
+                }
+            }
+
+            // Accumulate running average.
+            for (ws, wt) in w_sum.iter_mut().zip(w.iter()) {
+                for s in 0..4 {
+                    ws[s] += wt[s];
+                }
+            }
+            for r in 0..4 {
+                for c in 0..4 {
+                    trans_sum[r][c] += trans[r][c];
+                }
+            }
+        }
+    }
+
+    let inv_steps = 1.0 / (step.max(1) as f64);
+    let mut max_abs = 1e-6f64;
+    for ws in &w_sum {
+        for &v in ws {
+            let a = (v * inv_steps).abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    for row in &trans_sum {
+        for &v in row {
+            let a = (v * inv_steps).abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    let scale = 12_000.0 / max_abs;
+
+    let f = File::create(out_path).expect("create crf_model.bin");
+    let mut bw = BufWriter::new(f);
+    let mut written = 0usize;
+    write_bytes(&mut bw, &mut written, b"GSEC");
+    write_u32(&mut bw, &mut written, CRF_BUCKETS as u32);
+
+    for r in 0..4 {
+        for c in 0..4 {
+            let q = if VALID_TRANS[r][c] {
+                (trans_sum[r][c] * inv_steps * scale).round() as i32
+            } else {
+                INVALID_TRANS
+            };
+            write_i32(&mut bw, &mut written, q);
+        }
+    }
+    assert_eq!(written, 72);
+
+    for ws in &w_sum {
+        for &v in ws {
+            let q = (v * inv_steps * scale)
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            write_bytes(&mut bw, &mut written, &q.to_le_bytes());
+        }
+    }
+    bw.flush().unwrap();
 }

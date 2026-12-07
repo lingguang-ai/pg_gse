@@ -5,6 +5,32 @@ All notable changes to `pg_gse` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Unsupervised Corpus New-Word Discovery (`gse_discover_words`, `src/gse/discover.rs`)**:
+  - Two-pass pure-Rust Pointwise Mutual Information (PMI) + Left/Right Branching
+    Entropy miner with sub-fragment suppression and 128 MB SPI safety guard.
+  - Optional `auto_add => true` batch-inserts newly discovered domain terms into
+    `pg_gse_custom_word` (`ON CONFLICT DO NOTHING`, preserving user-disabled
+    words) with a single trigger fire for real-time zero-reconnect pool sync.
+- **Zero-Copy Linear Structured Perceptron / CRF Precision Mode (`src/gse/crf.rs`, `src/gse/crf_features.rs`)**:
+  - Build-time trained 65,536-bucket (`512 KB`, L2-resident `.rodata`, 0 MB heap)
+    Averaged Structured Perceptron over 16 pure-integer feature templates
+    (`c[-2..+2]` unigrams, char bigrams/skip-bigram, 4-tier DAG & dictionary
+    boundary features, and morphological affix classes) with overflow-safe `i64`
+    Viterbi BMES decoding (~50 MB/s uncached on CPU).
+  - Quoted short-term extraction (`“...”`, `‘...’`, `「...」`, `『...』`, `《...》`)
+    preserving intact quoted phrases alongside T2S-aware constituent subwords for
+    unquoted query recall and deduplicated `ts_headline`.
+  - Exposed via `pg_gse.mode = 'smart'` / `'crf'`, `gse_cut_smart(text)`, and
+    fixed text search configuration `gse_chinese_smart`.
+- **Zero-Overhead CJK Date/Time Entity Recognition & TF-IDF Noise Filtering**:
+  - Recognizes `12月2日`, `2026年12月2日`, `10时30分` cleanly with `CutSearch`
+    sub-components and `t` POS tag; filters pure numeric/date noise out of
+    default `gse_extract_tags()`.
+- **Head-to-Head `zhparser` v2.4 Live PostgreSQL Benchmark (`sql/benchmark_vs_zhparser.sql`)**.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

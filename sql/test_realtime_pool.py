@@ -218,6 +218,47 @@ def main():
         conn_b.query("RESET search_path")
         conn_a.query("TRUNCATE pg_gse_custom_word")
 
+        # 10) Unsupervised gse_discover_words(auto_add => true) real-time pool sync!
+        conn_a.query("DROP TABLE IF EXISTS pool_discover_corpus")
+        conn_a.query("CREATE TABLE pool_discover_corpus (content text)")
+        conn_a.query(
+            """
+            INSERT INTO pool_discover_corpus (content) VALUES
+              ('专家指出，平台经济领域的算法共谋行为隐蔽性强。'),
+              ('业内认为，治理算法共谋需要技术审查与合规指引。'),
+              ('调研发现，利用动态定价实施算法共谋的风险正在上升。'),
+              ('监管机构重点排查算法共谋与纵向垄断问题。'),
+              ('针对大型科技企业的扼杀式收购，多国已建立审查机制。'),
+              ('近年来，关于扼杀式收购的法律界定持续完善。'),
+              ('风险投资界高度关注反垄断对扼杀式收购的审查标准。'),
+              ('政策文件提出坚决防范扼杀式收购行为。')
+            """
+        )
+        assert_eq(
+            "discover_before_auto_add",
+            conn_b.scalar("SELECT '算法共谋' = ANY(gse_cut('警惕算法共谋与扼杀式收购'))"),
+            "f",
+        )
+        added_cnt = conn_a.scalar(
+            "SELECT count(*) FROM gse_discover_words("
+            "'SELECT content FROM pool_discover_corpus', 3, 1.5, 0.7, 6, 20, true) "
+            "WHERE word IN ('算法共谋', '扼杀式收购') AND added"
+        )
+        assert_eq("discover_auto_add_count", added_cnt, "2")
+        # Immediately visible on Conn B (same persistent PID, ZERO reconnect!)
+        assert_eq(
+            "discover_auto_add_realtime_in_pool_1",
+            conn_b.scalar("SELECT '算法共谋' = ANY(gse_cut('警惕算法共谋与扼杀式收购'))"),
+            "t",
+        )
+        assert_eq(
+            "discover_auto_add_realtime_in_pool_2",
+            conn_b.scalar("SELECT '扼杀式收购' = ANY(gse_cut('警惕算法共谋与扼杀式收购'))"),
+            "t",
+        )
+        conn_a.query("DROP TABLE pool_discover_corpus")
+        conn_a.query("TRUNCATE pg_gse_custom_word")
+
         # Final verification: Conn B NEVER reconnected!
         assert_eq("conn_b_same_pid_final", conn_b.scalar("SELECT pg_backend_pid()"), pid_b)
         print("ALL REALTIME POOL TESTS PASSED (ZERO RECONNECTS)!")

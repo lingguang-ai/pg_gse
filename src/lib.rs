@@ -46,7 +46,7 @@ fn gse_tokenize_with_mode(
     let mode = match CutMode::parse(mode) {
         Some(m) => m,
         None => error!(
-            "gse_tokenize: unknown mode '{}', expected 'precise', 'dag', 'search', 'all', or 'hmm'",
+            "gse_tokenize: unknown mode '{}', expected 'precise', 'dag', 'search', 'all', 'hmm', or 'smart'/'crf'",
             mode
         ),
     };
@@ -68,6 +68,9 @@ fn tokenize_impl(
         let mut out = Vec::with_capacity(spans.len());
         for sp in spans {
             if sp.kind == TokenKind::Blank {
+                continue;
+            }
+            if mode == CutMode::Smart && sp.kind == TokenKind::Subword {
                 continue;
             }
             if filter_punct && sp.kind == TokenKind::Punct {
@@ -106,7 +109,7 @@ fn gse_tokenize_full(
     let cut_mode = match mode {
         Some(m) => CutMode::parse(m).unwrap_or_else(|| {
             error!(
-                "gse_tokenize_full: unknown mode '{}', expected 'precise', 'dag', 'search', 'all', or 'hmm'",
+                "gse_tokenize_full: unknown mode '{}', expected 'precise', 'dag', 'search', 'all', 'hmm', or 'smart'/'crf'",
                 m
             )
         }),
@@ -189,6 +192,14 @@ fn gse_cut_all(text: &str) -> Vec<String> {
 #[pg_extern(stable)]
 fn gse_cut_hmm(text: &str) -> Vec<String> {
     dict_sync::with_fresh_engine(|eng| eng.cut_words(text, CutMode::Hmm, true, true, true))
+}
+
+/// Precision segmentation using the `.rodata` Linear Structured Perceptron / CRF
+/// model plus quoted-term extraction (`CutMode::Smart`).
+#[pg_extern(stable)]
+fn gse_cut_smart(text: &str) -> Vec<String> {
+    let alpha_num = guc::current_alpha_num();
+    dict_sync::with_fresh_engine(|eng| eng.cut_words(text, CutMode::Smart, true, alpha_num, true))
 }
 
 /// Cut and remove stop words (`go-ego/gse` `CutStop(text, hmm)`).
@@ -388,7 +399,7 @@ fn gse_set_mode(mode: &str) -> bool {
             true
         }
         None => error!(
-            "gse_set_mode: unknown mode '{}', expected 'precise', 'dag', 'search', 'all', or 'hmm'",
+            "gse_set_mode: unknown mode '{}', expected 'precise', 'dag', 'search', 'all', 'hmm', or 'smart'/'crf'",
             mode
         ),
     }
@@ -536,6 +547,118 @@ fn gse_remove_stop_word(word: &str) -> bool {
     true
 }
 
+/// Unsupervised corpus new-word discovery via Pointwise Mutual Information (PMI)
+/// and Left/Right Branching Entropy.
+///
+/// Scans the first text column returned by `query_sql` (read-only SPI) and surfaces
+/// cohesive emerging domain terms absent from the active dictionary. When
+/// `auto_add => true`, batch-upserts discovered words directly into
+/// `pg_gse_custom_word` (immediately synced across all pooled backends without
+/// reconnecting!).
+#[pg_extern]
+#[allow(clippy::type_complexity)]
+fn gse_discover_words(
+    query_sql: &str,
+    min_freq: default!(i32, 3),
+    min_pmi: default!(f64, 2.0),
+    min_entropy: default!(f64, 0.8),
+    max_word_len: default!(i32, 6),
+    top_k: default!(i32, 100),
+    auto_add: default!(bool, false),
+) -> TableIterator<
+    'static,
+    (
+        name!(word, String),
+        name!(freq, i64),
+        name!(pmi, f64),
+        name!(left_entropy, f64),
+        name!(right_entropy, f64),
+        name!(score, f64),
+        name!(added, bool),
+    ),
+> {
+    let q = query_sql.trim();
+    if q.is_empty() {
+        error!("gse_discover_words: query_sql must not be empty");
+    }
+    let cfg = gse::DiscoverConfig {
+        min_freq: min_freq.max(2) as usize,
+        min_pmi,
+        min_entropy,
+        max_word_len: max_word_len.clamp(2, 10) as usize,
+        top_k: top_k.max(0) as usize,
+    };
+
+    // 1) Collect document strings via read-only SPI (first column of query_sql),
+    //    guarded against accidental OOM on multi-gigabyte un-limited tables.
+    const MAX_DISCOVER_BYTES: usize = 128 * 1024 * 1024;
+    let docs: Vec<String> = Spi::connect(|client| -> spi::Result<Vec<String>> {
+        let table = client.select(q, None, &[])?;
+        let mut out = Vec::new();
+        let mut total_bytes = 0usize;
+        for row in table {
+            if let Some(txt) = row.get::<String>(1)? {
+                if !txt.is_empty() {
+                    total_bytes += txt.len();
+                    if total_bytes > MAX_DISCOVER_BYTES {
+                        error!(
+                            "gse_discover_words: input exceeds 128 MB cap; pass a sampled/LIMIT query"
+                        );
+                    }
+                    out.push(txt);
+                }
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_else(|e| error!("gse_discover_words query failed: {}", e));
+
+    // 2) Run pure-Rust PMI + Left/Right Branching Entropy discovery.
+    let doc_refs: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
+    let found = dict_sync::with_fresh_engine(|eng| {
+        gse::discover_new_words(&doc_refs, &eng.dict_view(), &eng.stop_view(), &cfg)
+    });
+
+    // 3) Optionally batch-insert discovered words into pg_gse_custom_word (1 trigger fire;
+    //    ON CONFLICT DO NOTHING preserves user-disabled words and custom frequencies).
+    let did_add = if auto_add && !found.is_empty() {
+        let table = dict_sync::extension_table_ident("pg_gse_custom_word")
+            .unwrap_or_else(|| "pg_gse_custom_word".to_string());
+        let words_arr: Vec<String> = found.iter().map(|w| w.word.clone()).collect();
+        let tf_arr: Vec<f64> = found
+            .iter()
+            .map(|w| ((w.freq as f64) * 100.0).max(500.0))
+            .collect();
+        let sql = format!(
+            "INSERT INTO {} (word, tf, pos, enabled, updated_at) \
+             SELECT w, t, 'n', true, now() FROM unnest($1::text[], $2::float8[]) AS u(w, t) \
+             ON CONFLICT (word) DO NOTHING",
+            table
+        );
+        Spi::run_with_args(&sql, &[words_arr.into(), tf_arr.into()])
+            .unwrap_or_else(|e| error!("gse_discover_words auto_add failed: {}", e));
+        true
+    } else {
+        false
+    };
+
+    let rows: Vec<_> = found
+        .into_iter()
+        .map(|w| {
+            (
+                w.word,
+                w.freq as i64,
+                w.pmi,
+                w.left_entropy,
+                w.right_entropy,
+                w.score,
+                did_add,
+            )
+        })
+        .collect();
+    TableIterator::new(rows)
+}
+
 /// Force immediate reload of custom dictionary & stop words in this backend and
 /// broadcast invalidation to all other backends in the cluster/pool.
 ///
@@ -645,6 +768,14 @@ CREATE TEXT SEARCH PARSER gse_all (
     HEADLINE = gse_headline
 );
 
+CREATE TEXT SEARCH PARSER gse_smart (
+    START    = gse_start_smart,
+    GETTOKEN = gse_gettoken,
+    END      = gse_end,
+    LEXTYPES = gse_lextypes,
+    HEADLINE = gse_headline
+);
+
 -- Primary configuration: maps semantic word tokens to `simple`, leaving
 -- `punct`, `blank`, `stopword`, and `posfiltered` unmapped so tsvector/BM25
 -- stay clean while ts_headline preserves exact original formatting.
@@ -662,6 +793,10 @@ ALTER TEXT SEARCH CONFIGURATION gse_chinese_search
 
 CREATE TEXT SEARCH CONFIGURATION gse_chinese_all (PARSER = gse_all);
 ALTER TEXT SEARCH CONFIGURATION gse_chinese_all
+    ADD MAPPING FOR word, subword, asciiword, numword WITH simple;
+
+CREATE TEXT SEARCH CONFIGURATION gse_chinese_smart (PARSER = gse_smart);
+ALTER TEXT SEARCH CONFIGURATION gse_chinese_smart
     ADD MAPPING FOR word, subword, asciiword, numword WITH simple;
 
 -- Custom user dictionary table (zhparser parity + soft delete / disable)
@@ -697,6 +832,8 @@ COMMENT ON TEXT SEARCH CONFIGURATION gse_chinese_search IS
     'Fixed CutSearch mode GSE segmentation for high-recall BM25 indexing';
 COMMENT ON TEXT SEARCH CONFIGURATION gse_chinese_precise IS
     'Fixed CutPrecise mode GSE segmentation for exact matching';
+COMMENT ON TEXT SEARCH CONFIGURATION gse_chinese_smart IS
+    'Fixed Smart/CRF mode (Linear Structured Perceptron + quoted-term extraction) for ambiguity & OOV precision';
 "#,
     name = "gse_parser",
     requires = [
@@ -704,6 +841,7 @@ COMMENT ON TEXT SEARCH CONFIGURATION gse_chinese_precise IS
         gse_start_precise,
         gse_start_search,
         gse_start_all,
+        gse_start_smart,
         gse_gettoken,
         gse_end,
         gse_lextypes,
@@ -961,6 +1099,210 @@ mod unit_tests {
     }
 
     #[test]
+    fn test_smart_crf_mode_ambiguity_oov_quotes_and_custom() {
+        let mut eng = GseEngine::new();
+
+        // 1) Classic Chinese contextual ambiguities resolved by Linear Structured Perceptron
+        let amb1 = eng.cut_words("南京市长江大桥", CutMode::Smart, true, true, false);
+        assert_eq!(amb1, vec!["南京市", "长江大桥"], "got: {:?}", amb1);
+
+        // Context-dependent disambiguation on the exact same substring `乒乓球拍卖`:
+        let amb2a = eng.cut_words("乒乓球拍卖会现场", CutMode::Smart, true, true, false);
+        assert!(
+            amb2a.contains(&"乒乓球".to_string()) && amb2a.contains(&"拍卖".to_string()),
+            "got: {:?}",
+            amb2a
+        );
+        let amb2b = eng.cut_words("这副乒乓球拍卖完了", CutMode::Smart, true, true, false);
+        assert!(
+            amb2b.contains(&"乒乓球拍".to_string()) && amb2b.contains(&"卖".to_string()),
+            "got: {:?}",
+            amb2b
+        );
+
+        let amb3 = eng.cut_words("研究生命的起源", CutMode::Smart, true, true, false);
+        assert_eq!(amb3, vec!["研究", "生命", "的", "起源"], "got: {:?}", amb3);
+
+        let amb4 = eng.cut_words("结婚的和尚未结婚的", CutMode::Smart, true, true, false);
+        assert_eq!(
+            amb4,
+            vec!["结婚", "的", "和", "尚未", "结婚", "的"],
+            "got: {:?}",
+            amb4
+        );
+
+        // 2) Quoted short phrases (`“...”`, `《...》`, `「...」`) extracted intact WITHOUT custom dict!
+        let quoted = eng.cut_words(
+            "12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。",
+            CutMode::Smart,
+            true,
+            true,
+            false,
+        );
+        assert!(quoted.contains(&"12月2日".to_string()), "got: {:?}", quoted);
+        assert!(
+            quoted.contains(&"全网最低价".to_string()),
+            "quoted phrase missing: {:?}",
+            quoted
+        );
+        assert!(
+            quoted.contains(&"市场监管总局".to_string()),
+            "org compound missing: {:?}",
+            quoted
+        );
+        assert!(
+            quoted.contains(&"扼杀式收购".to_string()),
+            "productive X式Y compound missing: {:?}",
+            quoted
+        );
+
+        let book = eng.cut_words(
+            "依据《反垄断法》和「向量检索」规范",
+            CutMode::Smart,
+            true,
+            true,
+            false,
+        );
+        assert!(book.contains(&"反垄断法".to_string()), "got: {:?}", book);
+        assert!(book.contains(&"向量检索".to_string()), "got: {:?}", book);
+
+        // 2b) Unseen normal sentences stay clean (no over-merging regression!)
+        let normal = eng.cut_words(
+            "苹果公司发布了新款智能手机",
+            CutMode::Smart,
+            true,
+            true,
+            false,
+        );
+        assert!(
+            normal.contains(&"苹果公司".to_string()) || normal.contains(&"苹果".to_string()),
+            "got: {:?}",
+            normal
+        );
+        assert!(normal.contains(&"发布".to_string()), "got: {:?}", normal);
+        assert!(normal.contains(&"新款".to_string()), "got: {:?}", normal);
+        assert!(normal.contains(&"手机".to_string()), "got: {:?}", normal);
+
+        // 3) Custom dictionary additions AND deletions both take precedence in Smart mode
+        let overlay = CustomDictOverlay::from_rows(
+            &BASE_DICT,
+            [
+                ("算法共谋", 5000.0, "n", true),
+                ("自然语言", 0.0, "x", false),
+            ],
+        );
+        eng.replace_custom_dict(overlay);
+        let with_custom = eng.cut_words("警惕算法共谋风险", CutMode::Smart, true, true, false);
+        assert!(
+            with_custom.contains(&"算法共谋".to_string()),
+            "custom override missing in Smart mode: {:?}",
+            with_custom
+        );
+        let with_del = eng.cut_words("自然语言处理", CutMode::Smart, true, true, false);
+        assert!(
+            !with_del.contains(&"自然语言".to_string()),
+            "deleted word leaked in Smart mode: {:?}",
+            with_del
+        );
+
+        // 4) Unseen OOV generalization (compounds NOT in data/crf_train.txt!)
+        let unseen = eng.cut_words(
+            "依据《数据安全法》整治“零元购”与补贴式倾销",
+            CutMode::Smart,
+            true,
+            true,
+            false,
+        );
+        assert!(
+            unseen.contains(&"数据安全法".to_string()),
+            "got: {:?}",
+            unseen
+        );
+        assert!(unseen.contains(&"零元购".to_string()), "got: {:?}", unseen);
+        assert!(
+            unseen.contains(&"补贴式倾销".to_string()),
+            "got: {:?}",
+            unseen
+        );
+    }
+
+    #[test]
+    fn test_discover_new_words_pmi_and_entropy() {
+        use crate::gse::{discover_new_words, DiscoverConfig};
+
+        let eng = GseEngine::new();
+        // Realistic mini-corpus where emerging antitrust/tech terms appear across diverse contexts
+        let docs = [
+            "12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。",
+            "专家指出，平台经济领域的算法共谋行为隐蔽性强，监管部门正在研究应对方案。",
+            "本次通报中，市场监管总局强调严厉打击全网最低价条款和滥用市场支配地位。",
+            "针对大型科技企业的扼杀式收购，多国反垄断机构已建立联合审查机制。",
+            "业内认为，治理算法共谋需要技术审查与合规指引双管齐下。",
+            "最新报告显示，平台经济合规建设已成为互联网企业核心议题。",
+            "多位学者在论坛讨论市场监管总局近期发布的反垄断指南。",
+            "电商平台强制要求商家签署全网最低价协议可能构成纵向垄断。",
+            "近年来，关于扼杀式收购的法律界定和执法案例持续增加。",
+            "新闻速递：市场监管总局就平台经济健康发展召开专题座谈会。",
+            "调研发现，利用动态定价模型实施算法共谋的风险正在上升。",
+            "消费者权益组织呼吁全面清理不合理的全网最低价限制。",
+            "风险投资界高度关注反垄断执法对扼杀式收购的审查标准。",
+        ];
+
+        let cfg = DiscoverConfig {
+            min_freq: 3,
+            min_pmi: 1.5,
+            min_entropy: 0.7,
+            max_word_len: 6,
+            top_k: 20,
+        };
+        let found = discover_new_words(&docs, &eng.dict_view(), &eng.stop_view(), &cfg);
+        let words: Vec<&str> = found.iter().map(|w| w.word.as_str()).collect();
+
+        // Must discover emerging domain terms absent from base dict
+        assert!(words.contains(&"市场监管总局"), "got: {:?}", words);
+        assert!(words.contains(&"平台经济"), "got: {:?}", words);
+        assert!(words.contains(&"算法共谋"), "got: {:?}", words);
+        assert!(words.contains(&"全网最低价"), "got: {:?}", words);
+        assert!(words.contains(&"扼杀式收购"), "got: {:?}", words);
+
+        // Must suppress bound fragments and skip already-known base words
+        assert!(!words.contains(&"场监管"), "fragment leaked: {:?}", words);
+        assert!(!words.contains(&"杀式收"), "fragment leaked: {:?}", words);
+        assert!(
+            !words.contains(&"反垄断"),
+            "known base word leaked: {:?}",
+            words
+        );
+        assert!(
+            !words.contains(&"发布会"),
+            "known base word leaked: {:?}",
+            words
+        );
+
+        // Repeated identical punctuation-bounded boilerplate MUST get 0 entropy and be rejected!
+        let boilerplate = ["测试，重复模板，结束"; 8];
+        let bp_found = discover_new_words(&boilerplate, &eng.dict_view(), &eng.stop_view(), &cfg);
+        assert!(
+            !bp_found.iter().any(|w| w.word == "重复模板"),
+            "boilerplate inflated entropy: {:?}",
+            bp_found
+        );
+
+        // Explicitly deleted/disabled custom words MUST NOT be rediscovered!
+        let mut eng2 = GseEngine::new();
+        eng2.replace_custom_dict(CustomDictOverlay::from_rows(
+            &BASE_DICT,
+            [("算法共谋", 0.0, "n", false)],
+        ));
+        let found2 = discover_new_words(&docs, &eng2.dict_view(), &eng2.stop_view(), &cfg);
+        assert!(
+            !found2.iter().any(|w| w.word == "算法共谋"),
+            "deleted word resurrected: {:?}",
+            found2
+        );
+    }
+
+    #[test]
     fn test_cjk_dates_and_tfidf_noise_filter() {
         let eng = GseEngine::new();
         let sent = "12月2日，市场监管总局发布会点名平台经济三类新型垄断风险：算法共谋、“全网最低价”、扼杀式收购。";
@@ -1089,6 +1431,15 @@ mod unit_tests {
         }
         let gse_s_ms = t_gse_s.elapsed().as_secs_f64() * 1000.0;
 
+        let t_gse_smart = Instant::now();
+        let mut gse_smart_cnt = 0usize;
+        for _ in 0..iters {
+            gse_smart_cnt += eng
+                .cut_spans_ex(&unique_corpus, CutMode::Smart, true, true, false, false)
+                .len();
+        }
+        let gse_smart_ms = t_gse_smart.elapsed().as_secs_f64() * 1000.0;
+
         let t_jieba_s = Instant::now();
         let mut jieba_s_cnt = 0usize;
         for _ in 0..iters {
@@ -1120,6 +1471,7 @@ mod unit_tests {
              Cold init               : pg_gse = {:>6} us | jieba-rs = {:>6} us ({:.1}x faster)\n\
              Uncached Precise ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) | jieba-rs = {:>6.2} ms ({:>6.1} MB/s, {} toks) [{:.2}x]\n\
              Uncached Search  ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) | jieba-rs = {:>6.2} ms ({:>6.1} MB/s, {} toks) [{:.2}x]\n\
+             Uncached Smart   ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) [CRF/Perceptron]\n\
              Cached Search    ({:.2}MB): pg_gse = {:>6.2} ms ({:>6.1} MB/s, {} toks) | jieba-rs = {:>6.2} ms ({:>6.1} MB/s) [{:.1}x]\n",
             gse_init_us,
             jieba_init_us,
@@ -1140,6 +1492,10 @@ mod unit_tests {
             uniq_mb / (jieba_s_ms / 1000.0),
             jieba_s_cnt,
             jieba_s_ms / gse_s_ms,
+            uniq_mb,
+            gse_smart_ms,
+            uniq_mb / (gse_smart_ms / 1000.0),
+            gse_smart_cnt,
             rep_mb,
             gse_c_ms,
             rep_mb / (gse_c_ms / 1000.0),
@@ -1148,7 +1504,7 @@ mod unit_tests {
             rep_mb / (jieba_rep_ms / 1000.0),
             jieba_rep_ms / gse_c_ms,
         );
-        assert!(gse_p_cnt > 0 && gse_s_cnt > 0 && gse_c_cnt > 0);
+        assert!(gse_p_cnt > 0 && gse_s_cnt > 0 && gse_smart_cnt > 0 && gse_c_cnt > 0);
     }
 }
 
