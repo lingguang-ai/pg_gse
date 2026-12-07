@@ -1246,6 +1246,33 @@ mod unit_tests {
             macau
         );
         assert!(macau.contains(&"会展中心".to_string()), "got: {:?}", macau);
+
+        // 6) Mixed financial/tech news: embedded ASCII/hyphen/percent tokens (`DeepSeek`,
+        //    `10-Q`, `OpenAI`, `20%`) and HMM OOV words (`美股`, `营收`) stay 100% intact!
+        let fin = eng.cut_words(
+            "12月4日上午，DeepSeek组合综合外部消息分析称，美股周五大跌的直接导火索是两条消息叠加：英伟达推迟提交10-Q季度报告，以及OpenAI 11月营收较内部目标低近20%、新模型市场反响不及预期。",
+            CutMode::Smart,
+            true,
+            true,
+            false,
+        );
+        for expected in [
+            "12月4日",
+            "DeepSeek",
+            "美股",
+            "10-Q",
+            "OpenAI",
+            "11月",
+            "营收",
+            "20%",
+        ] {
+            assert!(
+                fin.contains(&expected.to_string()),
+                "missing '{}' in Smart output: {:?}",
+                expected,
+                fin
+            );
+        }
     }
 
     #[test]

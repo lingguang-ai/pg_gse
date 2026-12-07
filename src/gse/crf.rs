@@ -4,18 +4,19 @@
 //! (`[[i16; 4]; 65536]`, 512 KB in `.rodata`, L2 cache resident, 0 MB heap/conn)
 //! plus a 4×4 integer BMES transition matrix (`[[i32; 4]; 4]`).
 //!
-//! Inference runs pure integer `i64` Viterbi BMES decoding (overflow-safe on
-//! arbitrarily long blocks) with zero floating-point ops and zero per-call heap
-//! allocations.
+//! Inference runs on top of the 4-tier DAG + BMES HMM + ASCII-run spans, running
+//! pure integer `i64` Viterbi BMES decoding (overflow-safe on arbitrarily long
+//! blocks) with zero floating-point ops and zero per-call heap allocations.
 
 use crate::gse::crf_features::{
     char_affix_class, extract_char_features, CRF_BUCKETS, STATE_B, STATE_E, STATE_M, STATE_S,
     VALID_TRANS,
 };
+use crate::gse::dag::{classify_span_kind, TokenSpan};
+use crate::gse::dat::DictView;
 
 const INVALID_DP: i64 = i64::MIN / 4;
-use crate::gse::dag::{classify_span_kind, SegmenterScratch, TokenSpan};
-use crate::gse::dat::DictView;
+const HARD_LOCK: i64 = 250_000;
 
 #[inline]
 fn read_u32_le(b: &[u8], off: usize) -> u32 {
@@ -73,7 +74,7 @@ impl CrfModel {
         dag_tags: &[u8],
         dict_bmes: &[u8],
         affix_cls: &[u8],
-        custom_bonus: Option<&[[i64; 4]]>,
+        lock_bonus: Option<&[[i64; 4]]>,
         t: usize,
     ) -> [i64; 4] {
         let feats = extract_char_features(chars, dag_tags, dict_bmes, affix_cls, t);
@@ -85,7 +86,7 @@ impl CrfModel {
             emit[2] += w[2] as i64;
             emit[3] += w[3] as i64;
         }
-        if let Some(bonus) = custom_bonus {
+        if let Some(bonus) = lock_bonus {
             let b = bonus[t];
             emit[0] += b[0];
             emit[1] += b[1];
@@ -104,19 +105,22 @@ pub struct CrfScratch {
     pub dag_tags: Vec<u8>,
     pub dict_bmes: Vec<u8>,
     pub affix_cls: Vec<u8>,
-    pub custom_bonus: Vec<[i64; 4]>,
+    pub lock_bonus: Vec<[i64; 4]>,
     pub backptr: Vec<[u8; 4]>,
     pub states: Vec<u8>,
 }
 
 /// Segment a Han/AlphaNum `block` using our `.rodata` Linear Structured Perceptron
-/// with 4-tier dictionary boundary features and exact `i64` Viterbi BMES decoding.
+/// refined on top of `base_spans` (from 4-tier DAG + BMES HMM + ASCII coalescing),
+/// locking intact ASCII/version/percent tokens (`DeepSeek`, `10-Q`, `OpenAI`, `20%`)
+/// and honoring custom dictionary additions and deletions.
+#[allow(clippy::too_many_arguments)]
 pub fn cut_block_crf(
     dict: &DictView<'_>,
     crf: &CrfModel,
     block: &str,
     base_byte: usize,
-    dag_route_next: &[u32],
+    base_spans: &[TokenSpan],
     scratch: &mut CrfScratch,
     out: &mut Vec<TokenSpan>,
 ) {
@@ -147,41 +151,74 @@ pub fn cut_block_crf(
         return;
     }
 
-    // 2) Derive DAG BMES tags (`dag_tags[0..n]`) from the 4-tier DAG shortest path.
+    // 2) Derive BMES `dag_tags[0..n]` from `base_spans` (DAG + HMM + ASCII coalescing).
+    //    Also lock pure-ASCII / mixed-alnum runs (`DeepSeek`, `10-Q`, `OpenAI`, `20%`, `4S店`)
+    //    so the Chinese character perceptron never shatters Latin/numeric tokens!
     scratch.dag_tags.clear();
     scratch.dag_tags.resize(n, STATE_S as u8);
+    let has_custom = !dict.overlay.is_empty();
+    let mut has_locks = has_custom;
+    if has_locks {
+        scratch.lock_bonus.clear();
+        scratch.lock_bonus.resize(n, [0i64; 4]);
+    }
+
     {
-        let mut x = 0usize;
         let mut ci = 0usize;
-        while x < n_bytes && ci < n {
-            let y = dag_route_next[x] as usize;
+        for sp in base_spans {
+            let rel_s = (sp.start as usize) - base_byte;
+            let rel_e = (sp.end as usize) - base_byte;
+            while ci < n && scratch.char_offsets[ci] < rel_s {
+                ci += 1;
+            }
             let start_ci = ci;
-            while ci < n && scratch.char_offsets[ci] < y {
+            while ci < n && scratch.char_offsets[ci] < rel_e {
                 ci += 1;
             }
             let span_chars = ci - start_ci;
+            if span_chars == 0 {
+                continue;
+            }
+            let tok = &block[rel_s..rel_e];
+            let lock_ascii = tok.as_bytes().iter().any(|b| b.is_ascii_alphanumeric());
+
             if span_chars == 1 {
                 scratch.dag_tags[start_ci] = STATE_S as u8;
-            } else if span_chars >= 2 {
+                if lock_ascii {
+                    if !has_locks {
+                        scratch.lock_bonus.clear();
+                        scratch.lock_bonus.resize(n, [0i64; 4]);
+                        has_locks = true;
+                    }
+                    scratch.lock_bonus[start_ci][STATE_S] += HARD_LOCK;
+                }
+            } else {
                 scratch.dag_tags[start_ci] = STATE_B as u8;
                 for tag in &mut scratch.dag_tags[(start_ci + 1)..(ci - 1)] {
                     *tag = STATE_M as u8;
                 }
                 scratch.dag_tags[ci - 1] = STATE_E as u8;
+
+                if lock_ascii {
+                    if !has_locks {
+                        scratch.lock_bonus.clear();
+                        scratch.lock_bonus.resize(n, [0i64; 4]);
+                        has_locks = true;
+                    }
+                    scratch.lock_bonus[start_ci][STATE_B] += HARD_LOCK;
+                    for bonus in &mut scratch.lock_bonus[(start_ci + 1)..(ci - 1)] {
+                        bonus[STATE_M] += HARD_LOCK;
+                    }
+                    scratch.lock_bonus[ci - 1][STATE_E] += HARD_LOCK;
+                }
             }
-            x = y;
         }
     }
 
     // 3) Compute dictionary span overlap bitmask (`dict_bmes[0..n]`) and custom-dict locks/penalties.
     scratch.dict_bmes.clear();
     scratch.dict_bmes.resize(n, 0);
-    let has_custom = !dict.overlay.is_empty();
     let has_deletions = dict.overlay.deleted_word_count() > 0;
-    if has_custom {
-        scratch.custom_bonus.clear();
-        scratch.custom_bonus.resize(n, [0i64; 4]);
-    }
 
     for i in 0..n {
         let start_b = scratch.char_offsets[i];
@@ -207,7 +244,6 @@ pub fn cut_block_crf(
 
         // Respect custom dictionary additions AND explicit deletions (`gse_delete_word`).
         if has_custom {
-            const LOCK: i64 = 250_000;
             dict.overlay
                 .common_prefix_search(&bytes[start_b..], |match_len, _| {
                     let end_b = start_b + match_len;
@@ -217,13 +253,13 @@ pub fn cut_block_crf(
                     }
                     if j <= n && scratch.char_offsets[j] == end_b {
                         if j - i == 1 {
-                            scratch.custom_bonus[i][STATE_S] += LOCK;
+                            scratch.lock_bonus[i][STATE_S] += HARD_LOCK;
                         } else {
-                            scratch.custom_bonus[i][STATE_B] += LOCK;
-                            for bonus in &mut scratch.custom_bonus[(i + 1)..(j - 1)] {
-                                bonus[STATE_M] += LOCK;
+                            scratch.lock_bonus[i][STATE_B] += HARD_LOCK;
+                            for bonus in &mut scratch.lock_bonus[(i + 1)..(j - 1)] {
+                                bonus[STATE_M] += HARD_LOCK;
                             }
-                            scratch.custom_bonus[j - 1][STATE_E] += LOCK;
+                            scratch.lock_bonus[j - 1][STATE_E] += HARD_LOCK;
                         }
                     }
                 });
@@ -233,12 +269,11 @@ pub fn cut_block_crf(
                 for j in (i + 2)..=max_j {
                     let candidate = &block[start_b..scratch.char_offsets[j]];
                     if dict.is_deleted(candidate) {
-                        // Strongly discourage emitting the deleted span as one unbroken token.
-                        scratch.custom_bonus[i][STATE_B] -= LOCK;
-                        for bonus in &mut scratch.custom_bonus[(i + 1)..(j - 1)] {
-                            bonus[STATE_M] -= LOCK;
+                        scratch.lock_bonus[i][STATE_B] -= HARD_LOCK;
+                        for bonus in &mut scratch.lock_bonus[(i + 1)..(j - 1)] {
+                            bonus[STATE_M] -= HARD_LOCK;
                         }
-                        scratch.custom_bonus[j - 1][STATE_E] -= LOCK;
+                        scratch.lock_bonus[j - 1][STATE_E] -= HARD_LOCK;
                     }
                 }
             }
@@ -249,8 +284,8 @@ pub fn cut_block_crf(
     if scratch.backptr.len() < n {
         scratch.backptr.resize(n, [0u8; 4]);
     }
-    let bonus_opt = if has_custom {
-        Some(scratch.custom_bonus.as_slice())
+    let bonus_opt = if has_locks {
+        Some(scratch.lock_bonus.as_slice())
     } else {
         None
     };
@@ -333,20 +368,4 @@ pub fn cut_block_crf(
             word_start = t + 1;
         }
     }
-}
-
-/// Convenience helper invoked from `dag.rs` after DAG routing has populated `scratch.route_next`.
-pub fn run_crf_with_dag(
-    dict: &DictView<'_>,
-    crf: &CrfModel,
-    block: &str,
-    base_byte: usize,
-    scratch: &mut SegmenterScratch,
-    out: &mut Vec<TokenSpan>,
-) {
-    let route_next = std::mem::take(&mut scratch.route_next);
-    let mut crf_sc = std::mem::take(&mut scratch.crf);
-    cut_block_crf(dict, crf, block, base_byte, &route_next, &mut crf_sc, out);
-    scratch.route_next = route_next;
-    scratch.crf = crf_sc;
 }

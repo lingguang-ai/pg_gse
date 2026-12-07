@@ -7,7 +7,7 @@
 //! - URL, email, version, and `AlphaNum` compound preservation
 //! - Optional 4,096-slot L2 direct-mapped hot clause cache (zero allocation on hit)
 
-use crate::gse::crf::{run_crf_with_dag, CrfModel, CrfScratch};
+use crate::gse::crf::{cut_block_crf, CrfModel, CrfScratch};
 use crate::gse::dat::DictView;
 use crate::gse::hmm::{is_hmm_han, HmmModel, HmmScratch};
 use crate::gse::pos::{classify_non_dict_pos, PosModel, PosScratch};
@@ -1208,8 +1208,38 @@ fn segment_multilingual_blocks(
                     if cut_all {
                         cut_block_all(dict, &t2s_buf, block_start, scratch, target_vec);
                     } else if use_crf {
-                        build_dag_and_route_inner(dict, &t2s_buf, scratch, char_offsets_ready);
-                        run_crf_with_dag(dict, crf, &t2s_buf, block_start, scratch, target_vec);
+                        let mut base_spans = std::mem::take(&mut scratch.temp_spans);
+                        base_spans.clear();
+                        if use_hmm {
+                            cut_block_dag_hmm_fast(
+                                dict,
+                                hmm,
+                                &t2s_buf,
+                                block_start,
+                                char_offsets_ready,
+                                scratch,
+                                &mut base_spans,
+                            );
+                        } else {
+                            cut_block_dag_no_hmm_fast(
+                                dict,
+                                &t2s_buf,
+                                block_start,
+                                char_offsets_ready,
+                                scratch,
+                                &mut base_spans,
+                            );
+                        }
+                        cut_block_crf(
+                            dict,
+                            crf,
+                            &t2s_buf,
+                            block_start,
+                            &base_spans,
+                            &mut scratch.crf,
+                            target_vec,
+                        );
+                        scratch.temp_spans = base_spans;
                     } else if use_hmm {
                         cut_block_dag_hmm_fast(
                             dict,
@@ -1251,8 +1281,38 @@ fn segment_multilingual_blocks(
                     if cut_all {
                         cut_block_all(dict, block, block_start, scratch, target_vec);
                     } else if use_crf {
-                        build_dag_and_route_inner(dict, block, scratch, char_offsets_ready);
-                        run_crf_with_dag(dict, crf, block, block_start, scratch, target_vec);
+                        let mut base_spans = std::mem::take(&mut scratch.temp_spans);
+                        base_spans.clear();
+                        if use_hmm {
+                            cut_block_dag_hmm_fast(
+                                dict,
+                                hmm,
+                                block,
+                                block_start,
+                                char_offsets_ready,
+                                scratch,
+                                &mut base_spans,
+                            );
+                        } else {
+                            cut_block_dag_no_hmm_fast(
+                                dict,
+                                block,
+                                block_start,
+                                char_offsets_ready,
+                                scratch,
+                                &mut base_spans,
+                            );
+                        }
+                        cut_block_crf(
+                            dict,
+                            crf,
+                            block,
+                            block_start,
+                            &base_spans,
+                            &mut scratch.crf,
+                            target_vec,
+                        );
+                        scratch.temp_spans = base_spans;
                     } else if use_hmm {
                         cut_block_dag_hmm_fast(
                             dict,
