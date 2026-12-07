@@ -43,7 +43,23 @@
 
 ## 性能基准
 
-Apple Silicon 环境（Release 编译）对比 `jieba-rs` v0.10.3 及 PostgreSQL 18 实测结果：
+### 1. PostgreSQL 18 实测正面对比：`pg_gse` vs `zhparser` v2.4 (`libscws -O3`)
+
+在同一 PostgreSQL 18.7 实例（Apple Silicon）上使用 [sql/benchmark_vs_zhparser.sql](sql/benchmark_vs_zhparser.sql) 端到端实测（含表扫描、`tsvector` 排序去重及索引构建开销）：
+
+| PostgreSQL 18 实测场景 | `pg_gse` v0.2.0 | `zhparser` v2.4 (`-O3`) | 提升 |
+|---|---:|---:|---:|
+| **2 万条唯一文档 `to_tsvector()`（3.40 MB，关闭缓存）** | **107.3 ms** (31.7 MB/s) | 315.6 ms (10.8 MB/s) | **快 2.94×** |
+| **2 万条唯一文档 `to_tsvector()`（搜索模式 vs `multi_short`）** | **113.1 ms** (30.1 MB/s) | 300.6 ms (11.3 MB/s) | **快 2.66×** |
+| **5 万条真实语料 `to_tsvector()`（5.83 MB，搜索模式 vs `multi_short`）** | **137.2 ms** (42.5 MB/s) | 517.9 ms (11.3 MB/s) | **快 3.77×** |
+| **2 万条唯一文档 BM25 建索引（`pg_textsearch`）** | **159.4 ms** (3,376 kB) | 358.2 ms (3,120 kB) | **快 2.25×** |
+| **2 万条唯一文档 GIN 建索引** | **271.0 ms** (2,568 kB) | 413.6 ms (2,360 kB) | **快 1.53×** |
+| **新连接首次 `to_tsvector()` 冷启动** | **1.01 ms** | 1.12 ms | **快 1.11×** |
+| **繁体中文 / 日语 / 韩语 / URL 与邮箱切分** | **完整切词与词干召回** | 被拆碎为单字与标点 | **代差级提升** |
+
+### 2. 核心 Rust 引擎对比：`pg_gse` vs `jieba-rs` v0.10.3
+
+Apple Silicon 环境（Release 编译）对比 `jieba-rs` v0.10.3：
 
 | 指标 | `pg_gse`（4 层原生 Rust 引擎） | `jieba-rs` v0.10.3 | 提升 |
 |---|---:|---:|---:|
@@ -51,9 +67,6 @@ Apple Silicon 环境（Release 编译）对比 `jieba-rs` v0.10.3 及 PostgreSQL
 | **无缓存精确模式 (`Cut`, cache OFF)** | **185–189 MB/s** | 133–135 MB/s | **1.37×–1.49×** |
 | **无缓存搜索模式 (`CutSearch`, cache OFF)** | **168–171 MB/s** | 112–114 MB/s | **1.47×–1.53×** |
 | **开启子句缓存 (`CutSearch`, cache ON)** | **1,519–1,579 MB/s** | 133–137 MB/s | **11.5×**（~75× `go-ego/gse`） |
-| **PG18 实测 10,000 篇多语言文档 BM25 建索引** | **40.1 ms**（索引仅 1,280 kB） | — | **24.9 万篇/秒** |
-| **PG18 实测 BM25 `<@>` Top-5 查询延迟** | **0.134 ms** | — | 亚毫秒级 |
-| **PG18 实测 50,000 篇 `to_tsvector`（6.28 MB）** | **76.1 ms**（无缓存 86.0 ms） | — | **65.7 万篇/秒** |
 
 ## 快速开始
 

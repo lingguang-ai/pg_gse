@@ -68,17 +68,35 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep technical details and 
 
 ## Benchmarks
 
-Measured on Apple Silicon (release build) comparing `pg_gse` against `jieba-rs` v0.10.3 on both a **1.01 MB unique corpus (cache OFF)** and a **3.12 MB real-world repeated corpus (cache ON)**, plus live PostgreSQL 18 SQL benchmarks:
+### 1. Live PostgreSQL 18 Head-to-Head: `pg_gse` vs `zhparser` v2.4 (`libscws -O3`)
 
-| Benchmark | `pg_gse` (4-Tier Rust Engine) | `jieba-rs` v0.10.3 | Result |
+Measured end-to-end inside the same PostgreSQL 18.7 instance on Apple Silicon using [sql/benchmark_vs_zhparser.sql](sql/benchmark_vs_zhparser.sql) (includes full PostgreSQL heap scan, detoasting, `tsvector` sorting/deduplication, and index build overhead):
+
+| Live PostgreSQL 18 Workload | `pg_gse` v0.2.0 | `zhparser` v2.4 (`-O3`) | Speedup |
+|---|---:|---:|---:|
+| **20k unique docs `to_tsvector()` (3.40 MB, cache OFF)** | **107.3 ms** (31.7 MB/s) | 315.6 ms (10.8 MB/s) | **2.94× faster** |
+| **20k unique docs `to_tsvector()` Search vs `multi_short`** | **113.1 ms** (30.1 MB/s) | 300.6 ms (11.3 MB/s) | **2.66× faster** |
+| **50k real-world docs `to_tsvector()` (5.83 MB, Search vs `multi_short`)** | **137.2 ms** (42.5 MB/s) | 517.9 ms (11.3 MB/s) | **3.77× faster** |
+| **20k unique docs BM25 `CREATE INDEX` (`pg_textsearch`)** | **159.4 ms** (3,376 kB) | 358.2 ms (3,120 kB) | **2.25× faster** |
+| **20k unique docs GIN `CREATE INDEX`** | **271.0 ms** (2,568 kB) | 413.6 ms (2,360 kB) | **1.53× faster** |
+| **Cold backend first `to_tsvector()` call** | **1.01 ms** | 1.12 ms | **1.11× faster** |
+| **Traditional CN / Japanese / Korean / URLs & Emails** | **Full word & stem recall** | Shattered into single chars & punct | **Qualitative leap** |
+
+Reproduce on any PostgreSQL instance with both extensions installed:
+```sh
+psql -X -v ON_ERROR_STOP=1 -f sql/benchmark_vs_zhparser.sql
+```
+
+### 2. Core Rust Engine: `pg_gse` vs `jieba-rs` v0.10.3
+
+Measured on Apple Silicon (release build) comparing the native Rust engine against `jieba-rs` v0.10.3 on both a **1.01 MB unique corpus (cache OFF)** and a **3.12 MB real-world repeated corpus (cache ON)**:
+
+| Engine Benchmark | `pg_gse` (4-Tier Rust Engine) | `jieba-rs` v0.10.3 | Result |
 |---|---:|---:|---:|
 | **Backend cold init** | **0.014–0.31 ms** (0 MB heap) | 81–105 ms (~40 MB heap) | **330×–5,700× faster** |
 | **Uncached `Cut` (Precise, cache OFF)** | **185–189 MB/s** | 133–135 MB/s | **1.37×–1.49× faster** |
 | **Uncached `CutSearch` (cache OFF)** | **168–171 MB/s** | 112–114 MB/s | **1.47×–1.53× faster** |
 | **Cached `CutSearch` (cache ON)** | **1,519–1,579 MB/s** | 133–137 MB/s | **11.5× faster** (~75× `go-ego/gse`) |
-| **Live PG18 BM25 index build (10k multilingual docs)** | **40.1 ms** (1,280 kB) | — | **249k docs/s** |
-| **Live PG18 BM25 `<@>` top-5 query** | **0.134 ms** | — | Sub-millisecond |
-| **Live PG18 `to_tsvector` (50k docs, 6.28 MB, 1.11M lexemes)** | **76.1 ms** (86.0 ms uncached) | — | **657k docs/s** (14.6M lex/s) |
 
 Reproduce locally:
 ```sh
