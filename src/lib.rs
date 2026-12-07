@@ -1084,10 +1084,10 @@ mod unit_tests {
         );
 
         // 4. URLs & Emails kept intact without trailing punctuation!
-        let web = "项目地址 https://github.com/smoothdvd/pg_gse，联系 dev@example.com.";
+        let web = "项目地址 https://github.com/lingguang-ai/pg_gse，联系 dev@example.com.";
         let web_words = eng.cut_words(web, CutMode::Precise, true, true, true);
         assert!(
-            web_words.contains(&"https://github.com/smoothdvd/pg_gse".to_string()),
+            web_words.contains(&"https://github.com/lingguang-ai/pg_gse".to_string()),
             "got: {:?}",
             web_words
         );

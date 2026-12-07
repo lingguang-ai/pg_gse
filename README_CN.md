@@ -4,8 +4,8 @@
 
 **高性能、100% 纯 Rust 原生实现的 PostgreSQL GSE 中文/多语言全文检索分词扩展**
 
-[![CI](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml/badge.svg)](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/smoothdvd/pg_gse?include_prereleases)](https://github.com/smoothdvd/pg_gse/releases)
+[![CI](https://github.com/lingguang-ai/pg_gse/actions/workflows/ci.yml/badge.svg)](https://github.com/lingguang-ai/pg_gse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lingguang-ai/pg_gse?include_prereleases)](https://github.com/lingguang-ai/pg_gse/releases)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017%20%7C%2018%20%7C%2019-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Rust](https://img.shields.io/badge/Rust-pgrx%200.20-DEA584?logo=rust&logoColor=white)](https://github.com/pgcentralfoundation/pgrx)
 [![License](https://img.shields.io/badge/License-PostgreSQL-blue.svg)](LICENSE)

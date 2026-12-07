@@ -32,7 +32,7 @@ FROM (VALUES
     ('Traditional CN', '自然語言處理與人工智慧技術廣泛應用於資料庫檢索'),
     ('Japanese',       '東京タワーでラーメンを食べながら高速な検索エンジンを作る'),
     ('Korean',         '한국어를 처리하는 자연어 검색 엔진'),
-    ('Tech + Web',     '我用Rust和C++开发4S店系统，访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com')
+    ('Tech + Web',     '我用Rust和C++开发4S店系统，访问 https://github.com/lingguang-ai/pg_gse 或 dev@example.com')
 ) AS t(label, sample);
 
 \echo ''
@@ -90,7 +90,7 @@ SELECT g AS id,
          WHEN 1 THEN '小明硕士毕业于中国科学院计算所，后在日本京都大学深造，研究分布式系统与搜索引擎。'
          WHEN 2 THEN '自然語言處理與人工智慧技術廣泛應用於繁體中文搜尋引擎與跨語言文件檢索系統。'
          WHEN 3 THEN '東京タワーでラーメンを食べながら高速な検索エンジンとデータベースを設計する。'
-         WHEN 4 THEN '한국어를 처리하는 자연어 엔진은 https://github.com/smoothdvd/pg_gse 에서 확인할 수 있습니다。'
+         WHEN 4 THEN '한국어를 처리하는 자연어 엔진은 https://github.com/lingguang-ai/pg_gse 에서 확인할 수 있습니다。'
          WHEN 5 THEN '华为Mate系列智能手机搭载自研芯片与鸿蒙操作系统，支持卫星通信与高速摄影功能。'
          WHEN 6 THEN '新能源汽车电池能量密度持续提升，超快充桩与智能驾驶辅助系统逐步普及。'
          WHEN 7 THEN '电商大促期间订单检索系统需要支持每秒数十万次商品标题分词与BM25相关性排序。'

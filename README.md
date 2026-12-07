@@ -4,8 +4,8 @@
 
 **High-performance, 100% native Rust GSE Chinese & multilingual full-text tokenizer for PostgreSQL**
 
-[![CI](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml/badge.svg)](https://github.com/smoothdvd/pg_gse/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/smoothdvd/pg_gse?include_prereleases)](https://github.com/smoothdvd/pg_gse/releases)
+[![CI](https://github.com/lingguang-ai/pg_gse/actions/workflows/ci.yml/badge.svg)](https://github.com/lingguang-ai/pg_gse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lingguang-ai/pg_gse?include_prereleases)](https://github.com/lingguang-ai/pg_gse/releases)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017%20%7C%2018%20%7C%2019-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Rust](https://img.shields.io/badge/Rust-pgrx%200.20-DEA584?logo=rust&logoColor=white)](https://github.com/pgcentralfoundation/pgrx)
 [![License](https://img.shields.io/badge/License-PostgreSQL-blue.svg)](LICENSE)
@@ -116,7 +116,7 @@ docker run -d --name pg_gse_demo -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
 
 ### Option 2: Prebuilt Linux Release Tarball
 
-Download the release tarball matching your PostgreSQL major version (`pg16`, `pg17`, `pg18`, or `pg19`) from [GitHub Releases](https://github.com/smoothdvd/pg_gse/releases) and extract into `$(pg_config --pkglibdir)` / `$(pg_config --sharedir)/extension`.
+Download the release tarball matching your PostgreSQL major version (`pg16`, `pg17`, `pg18`, or `pg19`) from [GitHub Releases](https://github.com/lingguang-ai/pg_gse/releases) and extract into `$(pg_config --pkglibdir)` / `$(pg_config --sharedir)/extension`.
 
 ### Option 3: Build From Source (`cargo-pgrx`)
 
@@ -241,7 +241,7 @@ SELECT to_tsvector('gse_chinese', '自然語言處理') @@ to_tsquery('gse_chine
 RESET pg_gse.t2s;
 SELECT gse_cut('東京タワーでラーメンを食べる');                -- => {東京,タワー,で,ラーメン,を,食,べる}
 SELECT gse_cut_search('한국어를 처리하는 자연어 엔진');        -- emits stem `한국어` + `한국어를`!
-SELECT gse_cut('访问 https://github.com/smoothdvd/pg_gse 或 dev@example.com');
+SELECT gse_cut('访问 https://github.com/lingguang-ai/pg_gse 或 dev@example.com');
 
 -- Dictionary inspection & frequency tuning
 SELECT * FROM gse_find('自然语言');
