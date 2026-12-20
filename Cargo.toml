@@ -1,6 +1,6 @@
 [package]
 name = "pg_gse"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["smoothdvd <madfxgao@gmail.com>"]
 description = "Full native Rust GSE Chinese/multilingual full-text tokenizer for PostgreSQL with real-time zero-reconnect custom dictionary sync and pg_textsearch BM25 support"

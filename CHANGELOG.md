@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
 - **Unsupervised Corpus New-Word Discovery (`gse_discover_words`, `src/gse/discover.rs`)**:
   - Two-pass pure-Rust Pointwise Mutual Information (PMI) + Left/Right Branching
@@ -30,6 +32,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     sub-components and `t` POS tag; filters pure numeric/date noise out of
     default `gse_extract_tags()`.
 - **Head-to-Head `zhparser` v2.4 Live PostgreSQL Benchmark (`sql/benchmark_vs_zhparser.sql`)**.
+- **Apple Silicon (`darwin-arm64`) & Linux ARM64 (`linux-arm64`) Prebuilt Releases**:
+  - Expanded `.github/workflows/release.yml` to build, live-verify, and publish
+    native `darwin-arm64` (PostgreSQL 16–18, `.dylib`) and `linux-arm64`
+    (PostgreSQL 16–19, `.so`) tarballs alongside `linux-x86_64`.
+
+### Fixed
+- **P0 Crash — Removed `panic = "abort"` from `[profile.release]` (`Cargo.toml`)**:
+  - Restored default `panic = "unwind"` required by `pgrx`'s `error!()`,
+    `#[pg_guard]`, and SPI error propagation so invalid inputs (e.g.,
+    `gse_tokenize('测试', 'bad_mode')`, `gse_set_mode(...)`, `gse_add_word('')`)
+    return clean SQL `ERROR`s instead of killing the backend with `SIGABRT` and
+    triggering PostgreSQL crash recovery.
+  - Added error-unwind regression tests in `sql/test_gse_full.sql` and
+    `sql/test_realtime_pool.py`.
+- **Bounded Thread-Local Memory High-Watermarks (`src/parser.rs`, `src/gse/`)**:
+  - Added `Drop`-guarded shrink caps on `SPAN_POOL` (`> 65_536 → 1_024`,
+    covering both the default fast path and the filtered path) and
+    `SegmenterScratch` (`DAG`, `t2s_buf`, `HMM`, `POS`, `CRF` scratch buffers)
+    so oversized outlier documents cannot pin tens/hundreds of MB permanently
+    in pooled backend processes.
+- **Early Release of `ParserInput::Owned` in `gse_end` (`src/parser.rs`)**:
+  - Resets `st.input` to `ParserInput::Empty` in `gse_end` instead of waiting
+    for PostgreSQL `MemoryContext` reset, reducing peak memory in multi-call
+    expressions and before `make_tsvector` allocation.
+- **Smart/CRF Mode Accuracy**:
+  - Derived Smart/CRF base spans from DAG+HMM+ASCII coalescing, locked embedded
+    ASCII tokens, lexicalized DAG-context features, and supported middle-dot
+    quoted titles.
+
+### Changed
+- Updated repository URLs and metadata to `https://github.com/lingguang-ai/pg_gse`.
 
 ## [0.2.0] - 2026-12-06
 
