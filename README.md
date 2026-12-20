@@ -128,6 +128,16 @@ cargo pgrx install --release --no-default-features --features pg19 --pg-config "
 
 *(Supports `pg15`, `pg16`, `pg17`, `pg18`, and `pg19` Cargo features.)*
 
+### Upgrading an Existing Installation
+
+After replacing the installed `pg_gse` binary/container image or extracting a newer release tarball (including the `pg_gse--<old>--<new>.sql` upgrade scripts in `extension/`), upgrade each database in place without dropping the extension:
+
+```sql
+ALTER EXTENSION pg_gse UPDATE;
+```
+
+In-place upgrades preserve all rows in `pg_gse_custom_word` and `pg_gse_stop_word`, real-time invalidation triggers, and existing GIN / `pg_textsearch` BM25 indexes without reindexing.
+
 ---
 
 ## Usage

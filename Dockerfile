@@ -52,9 +52,11 @@ RUN cargo fmt --check \
  && cargo clippy --locked --no-default-features --features pg${PG_MAJOR} -- -D warnings \
  && cargo test --locked --lib --release --no-default-features --features pg${PG_MAJOR} -- --nocapture unit_tests
 
-# 2) Release-package the extension artifact (.so + .sql + .control).
+# 2) Release-package the extension artifact (.so + .sql + .control) and verify upgrade script inclusion.
 RUN cargo pgrx package --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
-      --no-default-features --features pg${PG_MAJOR}
+      --no-default-features --features pg${PG_MAJOR} \
+ && sh sql/run_upgrade_test.sh --check-extdir \
+      "target/release/pg_gse-pg${PG_MAJOR}/usr/share/postgresql/${PG_MAJOR}/extension"
 
 # 3) Build & install pg_textsearch (BM25 engine) from source against the same PG major.
 RUN set -eux; \
@@ -78,6 +80,8 @@ RUN set -eux; \
     cargo pgrx install --release --no-default-features --features pg${PG_MAJOR} \
         --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config; \
     export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"; \
+    EXTDIR="/usr/share/postgresql/${PG_MAJOR}/extension"; \
+    sh sql/run_upgrade_test.sh --check-extdir "${EXTDIR}"; \
     run_suite() { \
         local preload="$1"; \
         local expect_shmem="$2"; \
@@ -94,6 +98,8 @@ RUN set -eux; \
         grep -A3 'match_2' /tmp/out1 | grep -q ' f$'; \
         psql -X -h /tmp -p 55432 -d postgres -v ON_ERROR_STOP=1 -f sql/test_gse_full.sql | tee /tmp/full.out; \
         ! grep -q '=false$' /tmp/full.out; \
+        EXTDIR="${EXTDIR}" PGHOST=/tmp PGPORT=55432 PGDATABASE=postgres \
+            EXPECT_SHMEM="$expect_shmem" sh sql/run_upgrade_test.sh; \
         PGHOST=/tmp PGPORT=55432 PGDATABASE=postgres EXPECT_SHMEM="$expect_shmem" python3 sql/test_realtime_pool.py; \
         if [ ! -f /home/dev/.skip_bm25 ]; then \
             psql -X -h /tmp -p 55432 -d postgres -v ON_ERROR_STOP=1 -f sql/test_bm25.sql | tee /tmp/m2.out; \
@@ -115,6 +121,7 @@ RUN set -eux; \
         run_suite "pg_textsearch" "f"; \
         run_suite "pg_textsearch,pg_gse" "t"; \
     fi; \
+    sh sql/run_upgrade_test.sh --check-extdir "${EXTDIR}"; \
     cp /usr/lib/postgresql/${PG_MAJOR}/lib/pg_gse.so /opt/pg_ext/lib/; \
     cp /usr/share/postgresql/${PG_MAJOR}/extension/pg_gse* /opt/pg_ext/extension/; \
     if [ ! -f /home/dev/.skip_bm25 ]; then \

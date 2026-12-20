@@ -58,6 +58,7 @@ jobs:
           docker cp "${cid}:/opt/pg_ext/extension/." dist/pkg/extension/
           docker rm "${cid}"
           rm -f dist/pkg/extension/pg_textsearch*
+          sh sql/run_upgrade_test.sh --check-extdir dist/pkg/extension
           cp LICENSE data/NOTICE.md README.md dist/pkg/
           tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-linux-${ARCH}.tar.gz" -C dist/pkg .
           ls -lh dist/pg_gse-*.tar.gz
@@ -113,6 +114,8 @@ jobs:
           set -eux
           cargo pgrx install --release --no-default-features --features "pg${PG_MAJOR}" \
             --pg-config "${PG_CONFIG}"
+          EXTDIR="$("${PG_CONFIG}" --sharedir)/extension"
+          sh sql/run_upgrade_test.sh --check-extdir "${EXTDIR}"
           run_suite() {
             local preload="$1"
             local expect_shmem="$2"
@@ -129,6 +132,8 @@ jobs:
             grep -A3 'match_2' /tmp/out1 | grep -q ' f$'
             psql -X -h /tmp -p 55432 -d postgres -v ON_ERROR_STOP=1 -f sql/test_gse_full.sql | tee /tmp/full.out
             ! grep -q '=false$' /tmp/full.out
+            PSQL_BIN="$(which psql)" EXTDIR="${EXTDIR}" PGHOST=/tmp PGPORT=55432 PGDATABASE=postgres \
+              EXPECT_SHMEM="$expect_shmem" sh sql/run_upgrade_test.sh
             PSQL_BIN="$(which psql)" PGHOST=/tmp PGPORT=55432 PGDATABASE=postgres \
               EXPECT_SHMEM="$expect_shmem" python3 sql/test_realtime_pool.py
             pg_ctl -D /tmp/pgdata -m fast stop
@@ -136,6 +141,7 @@ jobs:
           }
           run_suite "" "f"
           run_suite "pg_gse" "t"
+          sh sql/run_upgrade_test.sh --check-extdir "${EXTDIR}"
 
       - name: Package darwin-arm64 tarball
         env:
@@ -148,6 +154,7 @@ jobs:
           cp "${PKGLIBDIR}"/pg_gse.* dist/pkg/lib/
           cp "${SHAREDIR}"/extension/pg_gse.control dist/pkg/extension/
           cp "${SHAREDIR}"/extension/pg_gse--*.sql dist/pkg/extension/
+          sh sql/run_upgrade_test.sh --check-extdir dist/pkg/extension
           cp LICENSE data/NOTICE.md README.md dist/pkg/
           tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-darwin-arm64.tar.gz" -C dist/pkg .
           ls -lh dist/pg_gse-*.tar.gz
