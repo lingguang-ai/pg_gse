@@ -82,6 +82,16 @@ docker run -d --name pg_gse_demo -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
 
 从 [GitHub Releases](https://github.com/lingguang-ai/pg_gse/releases) 下载对应平台与 PostgreSQL 主版本的压缩包（Linux `x86_64`/`arm64` 支持 PG 16–19，macOS Apple Silicon `darwin-arm64` 支持 PG 16–18），将 `lib/` 与 `extension/` 分别解压至 `$(pg_config --pkglibdir)` 与 `$(pg_config --sharedir)/extension`。
 
+### 升级已有版本
+
+替换新版二进制、容器镜像或解压新版 Release 包后，在每个已安装 `pg_gse` 的数据库中直接原地升级（无需 `DROP EXTENSION`）：
+
+```sql
+ALTER EXTENSION pg_gse UPDATE;
+```
+
+原地升级会完整保留 `pg_gse_custom_word`、`pg_gse_stop_word` 自定义词库数据、实时同步触发器以及已有的 GIN / `pg_textsearch` BM25 索引。
+
 ### 中文 BM25 检索示例
 
 ```sql

@@ -37,6 +37,7 @@ docker build --build-arg PG_MAJOR=18 -t pg_gse-ci:pg18 .
 
 - [ ] Code is formatted with `cargo fmt` and passes `cargo clippy -- -D warnings`.
 - [ ] Unit tests (`cargo test --lib`) and live SQL / pool tests pass.
+- [ ] Any version bump in `pg_gse.control` / `Cargo.toml` includes a matching `sql/pg_gse--<prev>--<next>.sql` upgrade script (even a comment-only no-op file for Rust-only patch releases with no SQL changes) and passes `sql/test_upgrade.sql`.
 - [ ] New SQL functions or GUCs are documented in `README.md` (and `README_CN.md` where applicable) and covered in `sql/test_gse_full.sql`.
 - [ ] `Cargo.lock` is updated if dependencies changed.
 - [ ] No unrelated files or temporary artifacts are committed.

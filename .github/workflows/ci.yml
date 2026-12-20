@@ -52,11 +52,23 @@ jobs:
             fi
             sleep 1
           done
+          docker exec pg_smoke test -f "/usr/share/postgresql/${{ matrix.pg_major }}/extension/pg_gse--0.2.0--0.3.0.sql"
+          docker exec pg_smoke test ! -f "/usr/share/postgresql/${{ matrix.pg_major }}/extension/pg_gse--0.2.0.sql"
           docker exec pg_smoke psql -U postgres -v ON_ERROR_STOP=1 -c "
             CREATE EXTENSION pg_gse;
             SELECT gse_cut('我爱自然语言处理');
             SELECT gse_t2s('自然語言處理');
             SELECT shmem_enabled, base_word_count > 300000 FROM gse_dict_status();
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (
+                SELECT 1
+                FROM pg_extension_update_paths('pg_gse')
+                WHERE source = '0.2.0' AND target = '0.3.0' AND path IS NOT NULL
+              ) THEN
+                RAISE EXCEPTION 'missing 0.2.0 -> 0.3.0 update path in runtime image';
+              END IF;
+            END \$\$;
           "
           docker rm -f pg_smoke
 
