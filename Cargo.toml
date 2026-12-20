@@ -52,4 +52,5 @@ opt-level = 3
 lto = "thin"
 opt-level = 3
 codegen-units = 1
-panic = "abort"
+# NOTE: pgrx requires default `panic = "unwind"` so error!(), #[pg_guard], and SPI
+# error propagation unwind safely into PostgreSQL ereport(ERROR) instead of SIGABRT.

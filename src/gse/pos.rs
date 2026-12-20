@@ -419,4 +419,42 @@ impl PosScratch {
     fn layer_len(&self, t: usize) -> usize {
         self.layer_offsets[t + 1] - self.layer_offsets[t]
     }
+
+    #[inline]
+    pub(crate) fn maybe_shrink(&mut self) {
+        if self.chars.capacity() > 16_384 {
+            self.chars.clear();
+            self.chars.shrink_to(1_024);
+        }
+        if self.layer_offsets.capacity() > 16_384 {
+            self.layer_offsets.clear();
+            self.layer_offsets.shrink_to(1_024);
+        }
+        if self.states.capacity() > 65_536 {
+            self.states.clear();
+            self.states.shrink_to(4_096);
+        }
+        if self.scores.capacity() > 65_536 {
+            self.scores.clear();
+            self.scores.shrink_to(4_096);
+        }
+        if self.prev_idx.capacity() > 65_536 {
+            self.prev_idx.clear();
+            self.prev_idx.shrink_to(4_096);
+        }
+        if self.path.capacity() > 16_384 {
+            self.path.clear();
+            self.path.shrink_to(1_024);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.chars.capacity() * core::mem::size_of::<(usize, char)>()
+            + self.layer_offsets.capacity() * core::mem::size_of::<usize>()
+            + self.states.capacity()
+            + self.scores.capacity() * core::mem::size_of::<f64>()
+            + self.prev_idx.capacity() * core::mem::size_of::<u16>()
+            + self.path.capacity()
+    }
 }

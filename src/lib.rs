@@ -1555,6 +1555,35 @@ mod unit_tests {
         );
         assert!(gse_p_cnt > 0 && gse_s_cnt > 0 && gse_smart_cnt > 0 && gse_c_cnt > 0);
     }
+
+    #[test]
+    fn test_scratch_high_watermark_shrink() {
+        let eng = GseEngine::new();
+        // ~324 KB unpunctuated Simplified & Traditional blocks (> 100k chars in a single Han block)
+        let big_simp = "人工智能自然语言处理数据库引擎测试本".repeat(6_000);
+        let big_trad = "人工智慧自然語言處理資料庫引擎測試本".repeat(6_000);
+
+        assert!(!eng
+            .cut_spans(&big_simp, CutMode::Search, true, true, true)
+            .is_empty());
+        assert!(!eng
+            .cut_spans(&big_simp, CutMode::Smart, true, true, true)
+            .is_empty());
+        assert!(!eng
+            .cut_spans(&big_simp, CutMode::Hmm, true, true, true)
+            .is_empty());
+        assert!(!eng
+            .cut_spans(&big_trad, CutMode::Precise, true, true, true)
+            .is_empty());
+        assert!(!eng.pos(&big_simp, true, true, false).is_empty());
+
+        let retained = crate::gse::scratch_allocated_bytes();
+        assert!(
+            retained <= 512 * 1024,
+            "SCRATCH retained {} bytes (> 512 KB) after oversized unpunctuated docs",
+            retained
+        );
+    }
 }
 
 #[cfg(any(test, feature = "pg_test"))]

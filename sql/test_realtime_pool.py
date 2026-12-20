@@ -259,6 +259,33 @@ def main():
         conn_a.query("DROP TABLE pool_discover_corpus")
         conn_a.query("TRUNCATE pg_gse_custom_word")
 
+        # 11) Error-path unwind survival across pooled connections (regression for P0 panic="abort")
+        # Invalid arguments must return clean SQL ERRORs without aborting backends or
+        # disconnecting sibling pooled connection Conn B.
+        for err_label, bad_sql, expected_substr in [
+            ("err_tokenize_bad_mode", "SELECT * FROM gse_tokenize('测试', 'bad_mode');", "unknown mode"),
+            ("err_set_mode_invalid", "SELECT gse_set_mode('非法值');", "unknown mode"),
+            ("err_add_word_empty", "SELECT gse_add_word('');", "must not be empty"),
+        ]:
+            proc = subprocess.run(
+                [psql_bin, "-X", "-h", host, "-p", str(port), "-d", db, "-v", "ON_ERROR_STOP=1", "-c", bad_sql],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            assert proc.returncode == 1, (
+                f"FAIL [{err_label}]: expected psql rc=1 (SQL ERROR), got rc={proc.returncode}, stderr={proc.stderr!r}"
+            )
+            assert "ERROR:" in proc.stderr and expected_substr in proc.stderr, (
+                f"FAIL [{err_label}]: unexpected stderr={proc.stderr!r}"
+            )
+            assert "server closed the connection unexpectedly" not in proc.stderr, (
+                f"FAIL [{err_label}]: backend crashed instead of unwinding! stderr={proc.stderr!r}"
+            )
+            assert_eq(f"{err_label}_conn_b_survived", conn_b.scalar("SELECT pg_backend_pid()"), pid_b)
+            print(f"PASS [{err_label}]")
+
         # Final verification: Conn B NEVER reconnected!
         assert_eq("conn_b_same_pid_final", conn_b.scalar("SELECT pg_backend_pid()"), pid_b)
         print("ALL REALTIME POOL TESTS PASSED (ZERO RECONNECTS)!")

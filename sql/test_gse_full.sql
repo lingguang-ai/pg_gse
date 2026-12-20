@@ -296,4 +296,49 @@ SELECT 'discover_words_ok=' || (
        AND NOT added) = 5
 )::text;
 DROP TABLE pg_gse_discover_test;
+
+-- 20) Error-path unwind safety (regression for P0 panic="abort" crash!)
+-- Every error!() call MUST unwind cleanly into PostgreSQL ereport(ERROR)
+-- rather than aborting the backend with SIGABRT.
+DO $$
+DECLARE
+    caught int := 0;
+BEGIN
+    BEGIN
+        PERFORM * FROM gse_tokenize('测试', 'bad_mode');
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM LIKE '%unknown mode%' THEN
+            caught := caught + 1;
+        END IF;
+    END;
+
+    BEGIN
+        PERFORM gse_set_mode('invalid_mode');
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM LIKE '%unknown mode%' THEN
+            caught := caught + 1;
+        END IF;
+    END;
+
+    BEGIN
+        PERFORM gse_add_word('');
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM LIKE '%must not be empty%' THEN
+            caught := caught + 1;
+        END IF;
+    END;
+
+    BEGIN
+        PERFORM gse_add_stop_word('');
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM LIKE '%must not be empty%' THEN
+            caught := caught + 1;
+        END IF;
+    END;
+
+    IF caught <> 4 THEN
+        RAISE EXCEPTION 'error_unwind_regression_failed: expected 4 caught errors, got %', caught;
+    END IF;
+END $$;
+SELECT 'error_unwind_ok=true';
 RESET ALL;

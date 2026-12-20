@@ -267,6 +267,50 @@ pub struct SegmenterScratch {
     pub clause_cache: ClauseCache,
 }
 
+impl SegmenterScratch {
+    /// Shrink oversized outlier buffers so a single giant document cannot pin
+    /// tens or hundreds of megabytes permanently in a pooled backend's TLS.
+    /// Fixed-size `clause_cache` (2,048 slots) is intentionally left intact.
+    #[inline]
+    pub(crate) fn maybe_shrink(&mut self) {
+        #[inline]
+        fn shrink_vec<T>(v: &mut Vec<T>, max_cap: usize, keep_cap: usize) {
+            if v.capacity() > max_cap {
+                v.clear();
+                v.shrink_to(keep_cap);
+            }
+        }
+
+        shrink_vec(&mut self.char_offsets, 16_384, 1_024);
+        shrink_vec(&mut self.route_prob, 16_384, 1_024);
+        shrink_vec(&mut self.route_next, 16_384, 1_024);
+        shrink_vec(&mut self.temp_spans, 16_384, 1_024);
+        if self.t2s_buf.capacity() > 65_536 {
+            self.t2s_buf.clear();
+            self.t2s_buf.shrink_to(4_096);
+        }
+        self.hmm.maybe_shrink();
+        self.pos.maybe_shrink();
+        self.crf.maybe_shrink();
+    }
+}
+
+#[cfg(test)]
+impl SegmenterScratch {
+    /// Total heap bytes held by variable-size scratch buffers (excluding the
+    /// fixed-size L2 `ClauseCache`).
+    pub fn allocated_bytes(&self) -> usize {
+        self.char_offsets.capacity() * core::mem::size_of::<usize>()
+            + self.route_prob.capacity() * core::mem::size_of::<f32>()
+            + self.route_next.capacity() * core::mem::size_of::<u32>()
+            + self.temp_spans.capacity() * core::mem::size_of::<TokenSpan>()
+            + self.t2s_buf.capacity()
+            + self.hmm.allocated_bytes()
+            + self.pos.allocated_bytes()
+            + self.crf.allocated_bytes()
+    }
+}
+
 #[inline(always)]
 fn utf8_char_len(first_byte: u8) -> usize {
     if first_byte < 0x80 {

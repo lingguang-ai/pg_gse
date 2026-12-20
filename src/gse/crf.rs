@@ -110,6 +110,41 @@ pub struct CrfScratch {
     pub states: Vec<u8>,
 }
 
+impl CrfScratch {
+    #[inline]
+    pub(crate) fn maybe_shrink(&mut self) {
+        #[inline]
+        fn shrink<T>(v: &mut Vec<T>) {
+            if v.capacity() > 16_384 {
+                v.clear();
+                v.shrink_to(1_024);
+            }
+        }
+        shrink(&mut self.char_offsets);
+        shrink(&mut self.chars);
+        shrink(&mut self.dag_tags);
+        shrink(&mut self.dict_bmes);
+        shrink(&mut self.affix_cls);
+        shrink(&mut self.lock_bonus);
+        shrink(&mut self.backptr);
+        shrink(&mut self.states);
+    }
+}
+
+#[cfg(test)]
+impl CrfScratch {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.char_offsets.capacity() * core::mem::size_of::<usize>()
+            + self.chars.capacity() * core::mem::size_of::<u32>()
+            + self.dag_tags.capacity()
+            + self.dict_bmes.capacity()
+            + self.affix_cls.capacity()
+            + self.lock_bonus.capacity() * core::mem::size_of::<[i64; 4]>()
+            + self.backptr.capacity() * core::mem::size_of::<[u8; 4]>()
+            + self.states.capacity()
+    }
+}
+
 /// Segment a Han/AlphaNum `block` using our `.rodata` Linear Structured Perceptron
 /// refined on top of `base_spans` (from 4-tier DAG + BMES HMM + ASCII coalescing),
 /// locking intact ASCII/version/percent tokens (`DeepSeek`, `10-Q`, `OpenAI`, `20%`)
