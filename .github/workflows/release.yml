@@ -27,17 +27,17 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           docker system prune -af || true
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build & verify pg_gse for PostgreSQL ${{ matrix.pg_major }} (linux-${{ matrix.target.arch }})
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: builder
@@ -62,7 +62,7 @@ jobs:
           tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-linux-${ARCH}.tar.gz" -C dist/pkg .
           ls -lh dist/pg_gse-*.tar.gz
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pg_gse-pg${{ matrix.pg_major }}-linux-${{ matrix.target.arch }}
           path: dist/pg_gse-*.tar.gz
@@ -77,7 +77,7 @@ jobs:
     env:
       PGRX_VERSION: "0.20.1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install PostgreSQL ${{ matrix.pg_major }} (Homebrew)
         env:
@@ -152,7 +152,7 @@ jobs:
           tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-darwin-arm64.tar.gz" -C dist/pkg .
           ls -lh dist/pg_gse-*.tar.gz
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pg_gse-pg${{ matrix.pg_major }}-darwin-arm64
           path: dist/pg_gse-*.tar.gz
@@ -162,9 +162,9 @@ jobs:
     needs: [build-linux-packages, build-macos-packages]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: pg_gse-pg*
           path: artifacts
