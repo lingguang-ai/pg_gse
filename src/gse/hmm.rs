@@ -291,3 +291,35 @@ pub struct HmmScratch {
     prev: Vec<u8>,
     path: Vec<u8>,
 }
+
+impl HmmScratch {
+    #[inline]
+    pub(crate) fn maybe_shrink(&mut self) {
+        if self.chars.capacity() > 16_384 {
+            self.chars.clear();
+            self.chars.shrink_to(1_024);
+        }
+        if self.v.capacity() > 65_536 {
+            self.v.clear();
+            self.v.shrink_to(4_096);
+        }
+        if self.prev.capacity() > 65_536 {
+            self.prev.clear();
+            self.prev.shrink_to(4_096);
+        }
+        if self.path.capacity() > 16_384 {
+            self.path.clear();
+            self.path.shrink_to(1_024);
+        }
+    }
+}
+
+#[cfg(test)]
+impl HmmScratch {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.chars.capacity() * core::mem::size_of::<(usize, char)>()
+            + self.v.capacity() * core::mem::size_of::<f64>()
+            + self.prev.capacity()
+            + self.path.capacity()
+    }
+}

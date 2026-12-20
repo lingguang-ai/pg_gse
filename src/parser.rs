@@ -12,7 +12,7 @@ use rustc_hash::FxHashSet;
 
 use crate::dict_sync;
 use crate::gse::text::normalize_text;
-use crate::gse::{CutMode, TokenKind, TokenSpan, POS_MODEL, T2S_TABLE};
+use crate::gse::{CutMode, GseEngine, TokenKind, TokenSpan, POS_MODEL, T2S_TABLE};
 use crate::guc;
 
 pub const WORD_TOKID: c_int = 1;
@@ -29,6 +29,7 @@ pub const POSFILTERED_TOKID: c_int = 8;
 enum ParserInput {
     Borrowed { ptr: *const u8, len: usize },
     Owned(String),
+    Empty,
 }
 
 impl ParserInput {
@@ -37,6 +38,7 @@ impl ParserInput {
         match self {
             Self::Borrowed { ptr, .. } => *ptr,
             Self::Owned(s) => s.as_ptr(),
+            Self::Empty => core::ptr::null(),
         }
     }
 
@@ -47,6 +49,7 @@ impl ParserInput {
                 std::str::from_utf8_unchecked(core::slice::from_raw_parts(*ptr, *len))
             },
             Self::Owned(s) => s.as_str(),
+            Self::Empty => "",
         }
     }
 }
@@ -58,6 +61,9 @@ pub struct GseParserState {
     tokens: Vec<(u32, u32, c_int)>,
     cursor: usize,
 }
+
+const MAX_POOL_CAP: usize = 65_536;
+const SPAN_POOL_SHRINK_TARGET: usize = 1_024;
 
 thread_local! {
     /// Reusable backend-local pools so steady-state `to_tsvector()` / BM25
@@ -130,7 +136,6 @@ fn start_with_mode(buf: Internal, len: i32, fixed_mode: Option<CutMode>) -> Inte
     let filter_stop = guc::current_enable_stop_words();
     let filter_punct = guc::current_filter_punct();
     let pos_filter_list = guc::current_pos_filter();
-    let has_pos_filter = !pos_filter_list.is_empty();
 
     let text = input.as_str();
     let mut out = TOK_POOL.with(|cell| {
@@ -145,103 +150,18 @@ fn start_with_mode(buf: Internal, len: i32, fixed_mode: Option<CutMode>) -> Inte
     });
 
     dict_sync::with_fresh_engine(|eng| {
-        SPAN_POOL.with(|scell| {
-            let mut spans = scell.borrow_mut();
-            eng.cut_spans_into(text, mode, use_hmm, alpha_num, true, use_cache, &mut spans);
-
-            // Ultra-fast path when stop-word and POS filters are off (default for BM25).
-            if !filter_stop && !has_pos_filter {
-                out.reserve(spans.len());
-                for sp in spans.iter() {
-                    let tokid = match sp.kind {
-                        TokenKind::Word => WORD_TOKID,
-                        TokenKind::Subword => SUBWORD_TOKID,
-                        TokenKind::AsciiWord => ASCIIWORD_TOKID,
-                        TokenKind::NumWord => NUMWORD_TOKID,
-                        TokenKind::Punct => {
-                            if filter_punct {
-                                PUNCT_TOKID
-                            } else {
-                                WORD_TOKID
-                            }
-                        }
-                        TokenKind::Blank => BLANK_TOKID,
-                    };
-                    out.push((sp.start, sp.end, tokid));
-                }
-                return;
-            }
-
-            let stop = eng.stop_view();
-            let dict = eng.dict_view();
-            let pos_set: FxHashSet<&str> = if has_pos_filter {
-                pos_filter_list.iter().map(|s| s.as_str()).collect()
-            } else {
-                FxHashSet::default()
-            };
-
-            out.reserve(spans.len());
-            for sp in spans.iter() {
-                let tok = sp.as_str(text);
-                let tokid = match sp.kind {
-                    TokenKind::Blank => BLANK_TOKID,
-                    TokenKind::Punct => {
-                        if filter_punct {
-                            PUNCT_TOKID
-                        } else {
-                            WORD_TOKID
-                        }
-                    }
-                    TokenKind::Subword => {
-                        if filter_stop && stop.is_stop(tok) {
-                            STOPWORD_TOKID
-                        } else if has_pos_filter {
-                            let tag = POS_MODEL.classify_token(&dict, tok);
-                            if pos_set.contains(tag) {
-                                POSFILTERED_TOKID
-                            } else {
-                                SUBWORD_TOKID
-                            }
-                        } else {
-                            SUBWORD_TOKID
-                        }
-                    }
-                    TokenKind::AsciiWord => {
-                        if filter_stop && stop.is_stop(tok) {
-                            STOPWORD_TOKID
-                        } else if has_pos_filter && pos_set.contains("eng") {
-                            POSFILTERED_TOKID
-                        } else {
-                            ASCIIWORD_TOKID
-                        }
-                    }
-                    TokenKind::NumWord => {
-                        if filter_stop && stop.is_stop(tok) {
-                            STOPWORD_TOKID
-                        } else if has_pos_filter && pos_set.contains("m") {
-                            POSFILTERED_TOKID
-                        } else {
-                            NUMWORD_TOKID
-                        }
-                    }
-                    TokenKind::Word => {
-                        if filter_stop && stop.is_stop(tok) {
-                            STOPWORD_TOKID
-                        } else if has_pos_filter {
-                            let tag = POS_MODEL.classify_token(&dict, tok);
-                            if pos_set.contains(tag) {
-                                POSFILTERED_TOKID
-                            } else {
-                                WORD_TOKID
-                            }
-                        } else {
-                            WORD_TOKID
-                        }
-                    }
-                };
-                out.push((sp.start, sp.end, tokid));
-            }
-        });
+        tokenize_into_pool(
+            eng,
+            text,
+            mode,
+            use_hmm,
+            alpha_num,
+            use_cache,
+            filter_stop,
+            filter_punct,
+            &pos_filter_list,
+            &mut out,
+        );
     });
 
     Internal::new(GseParserState {
@@ -249,6 +169,132 @@ fn start_with_mode(buf: Internal, len: i32, fixed_mode: Option<CutMode>) -> Inte
         tokens: out,
         cursor: 0,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tokenize_into_pool(
+    eng: &GseEngine,
+    text: &str,
+    mode: CutMode,
+    use_hmm: bool,
+    alpha_num: bool,
+    use_cache: bool,
+    filter_stop: bool,
+    filter_punct: bool,
+    pos_filter_list: &[String],
+    out: &mut Vec<(u32, u32, c_int)>,
+) {
+    let has_pos_filter = !pos_filter_list.is_empty();
+    SPAN_POOL.with(|scell| {
+        struct SpanPoolGuard<'a>(&'a mut Vec<TokenSpan>);
+        impl Drop for SpanPoolGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                if self.0.capacity() > MAX_POOL_CAP {
+                    self.0.clear();
+                    self.0.shrink_to(SPAN_POOL_SHRINK_TARGET);
+                }
+            }
+        }
+
+        let mut spans_ref = scell.borrow_mut();
+        let guard = SpanPoolGuard(&mut spans_ref);
+        let spans = &mut *guard.0;
+        eng.cut_spans_into(text, mode, use_hmm, alpha_num, true, use_cache, spans);
+
+        // Ultra-fast path when stop-word and POS filters are off (default for BM25).
+        if !filter_stop && !has_pos_filter {
+            out.reserve(spans.len());
+            for sp in spans.iter() {
+                let tokid = match sp.kind {
+                    TokenKind::Word => WORD_TOKID,
+                    TokenKind::Subword => SUBWORD_TOKID,
+                    TokenKind::AsciiWord => ASCIIWORD_TOKID,
+                    TokenKind::NumWord => NUMWORD_TOKID,
+                    TokenKind::Punct => {
+                        if filter_punct {
+                            PUNCT_TOKID
+                        } else {
+                            WORD_TOKID
+                        }
+                    }
+                    TokenKind::Blank => BLANK_TOKID,
+                };
+                out.push((sp.start, sp.end, tokid));
+            }
+            return;
+        }
+
+        let stop = eng.stop_view();
+        let dict = eng.dict_view();
+        let pos_set: FxHashSet<&str> = if has_pos_filter {
+            pos_filter_list.iter().map(|s| s.as_str()).collect()
+        } else {
+            FxHashSet::default()
+        };
+
+        out.reserve(spans.len());
+        for sp in spans.iter() {
+            let tok = sp.as_str(text);
+            let tokid = match sp.kind {
+                TokenKind::Blank => BLANK_TOKID,
+                TokenKind::Punct => {
+                    if filter_punct {
+                        PUNCT_TOKID
+                    } else {
+                        WORD_TOKID
+                    }
+                }
+                TokenKind::Subword => {
+                    if filter_stop && stop.is_stop(tok) {
+                        STOPWORD_TOKID
+                    } else if has_pos_filter {
+                        let tag = POS_MODEL.classify_token(&dict, tok);
+                        if pos_set.contains(tag) {
+                            POSFILTERED_TOKID
+                        } else {
+                            SUBWORD_TOKID
+                        }
+                    } else {
+                        SUBWORD_TOKID
+                    }
+                }
+                TokenKind::AsciiWord => {
+                    if filter_stop && stop.is_stop(tok) {
+                        STOPWORD_TOKID
+                    } else if has_pos_filter && pos_set.contains("eng") {
+                        POSFILTERED_TOKID
+                    } else {
+                        ASCIIWORD_TOKID
+                    }
+                }
+                TokenKind::NumWord => {
+                    if filter_stop && stop.is_stop(tok) {
+                        STOPWORD_TOKID
+                    } else if has_pos_filter && pos_set.contains("m") {
+                        POSFILTERED_TOKID
+                    } else {
+                        NUMWORD_TOKID
+                    }
+                }
+                TokenKind::Word => {
+                    if filter_stop && stop.is_stop(tok) {
+                        STOPWORD_TOKID
+                    } else if has_pos_filter {
+                        let tag = POS_MODEL.classify_token(&dict, tok);
+                        if pos_set.contains(tag) {
+                            POSFILTERED_TOKID
+                        } else {
+                            WORD_TOKID
+                        }
+                    } else {
+                        WORD_TOKID
+                    }
+                }
+            };
+            out.push((sp.start, sp.end, tokid));
+        }
+    });
 }
 
 /// START for default `gse` parser (respects `pg_gse.mode` GUC, default `search`).
@@ -303,13 +349,17 @@ fn gse_gettoken(mut state: Internal, mut t: Internal, mut tlen: Internal) -> Int
     Internal::from(Some(pg_sys::Datum::from(tokid)))
 }
 
-/// END: return the token `Vec` capacity to the backend-local pool (up to 64k
-/// capacity to avoid retaining giant outlier allocations) for zero-alloc reuse.
-#[pg_extern(immutable, parallel_safe)]
-fn gse_end(mut state: Internal) {
-    if let Some(st) = unsafe { state.get_mut::<GseParserState>() } {
-        let mut toks = std::mem::take(&mut st.tokens);
-        if toks.capacity() <= 65_536 {
+impl GseParserState {
+    #[inline]
+    fn release_into_pool(&mut self) {
+        // Release any owned normalized/T2S String immediately in gse_end rather
+        // than waiting for PostgreSQL MemoryContext reset (reduces peak memory
+        // during multi-call expressions and before make_tsvector allocation).
+        self.input = ParserInput::Empty;
+        self.cursor = 0;
+
+        let mut toks = std::mem::take(&mut self.tokens);
+        if toks.capacity() <= MAX_POOL_CAP {
             toks.clear();
             TOK_POOL.with(|cell| {
                 let mut pool = cell.borrow_mut();
@@ -318,6 +368,15 @@ fn gse_end(mut state: Internal) {
                 }
             });
         }
+    }
+}
+
+/// END: return the token `Vec` capacity to the backend-local pool (up to 64k
+/// capacity to avoid retaining giant outlier allocations) for zero-alloc reuse.
+#[pg_extern(immutable, parallel_safe)]
+fn gse_end(mut state: Internal) {
+    if let Some(st) = unsafe { state.get_mut::<GseParserState>() } {
+        st.release_into_pool();
     }
 }
 
@@ -420,5 +479,83 @@ fn gse_headline(mut prs: Internal, opts: Internal, query: Internal) -> Internal 
             query.into_datum().unwrap(),
         );
         Internal::from(Some(res))
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_span_pool_high_watermark_both_paths() {
+        let eng = GseEngine::new();
+        // ~400 KB punctuated text producing > 80,000 CutSearch spans (> 65_536 cap)
+        let big = "人工智能自然语言处理数据库引擎测试。".repeat(7_500);
+
+        // 1) Default fast path (!filter_stop && !has_pos_filter) — previously hit early `return;`!
+        let mut out_fast = Vec::new();
+        tokenize_into_pool(
+            &eng,
+            &big,
+            CutMode::Search,
+            true,
+            true,
+            true,
+            false,
+            true,
+            &[],
+            &mut out_fast,
+        );
+        assert!(out_fast.len() > 65_536);
+        let cap_after_fast = SPAN_POOL.with(|cell| cell.borrow().capacity());
+        assert!(
+            cap_after_fast <= 1_024,
+            "SPAN_POOL retained capacity {} (> 1024) on default fast path",
+            cap_after_fast
+        );
+
+        // 2) Filtered path (filter_stop = true)
+        let mut out_filt = Vec::new();
+        tokenize_into_pool(
+            &eng,
+            &big,
+            CutMode::Search,
+            true,
+            true,
+            true,
+            true,
+            true,
+            &[],
+            &mut out_filt,
+        );
+        assert!(out_filt.len() > 65_536);
+        let cap_after_filt = SPAN_POOL.with(|cell| cell.borrow().capacity());
+        assert!(
+            cap_after_filt <= 1_024,
+            "SPAN_POOL retained capacity {} (> 1024) on filtered path",
+            cap_after_filt
+        );
+    }
+
+    #[test]
+    fn test_gse_end_releases_owned_input_and_caps_tok_pool() {
+        let mut st = GseParserState {
+            input: ParserInput::Owned("A".repeat(128 * 1024)),
+            tokens: Vec::with_capacity(100_000),
+            cursor: 42,
+        };
+        st.release_into_pool();
+
+        assert!(
+            st.input.as_str().is_empty(),
+            "gse_end must release ParserInput::Owned(String) immediately"
+        );
+        assert!(st.tokens.is_empty());
+        let tok_pool_cap = TOK_POOL.with(|cell| cell.borrow().capacity());
+        assert!(
+            tok_pool_cap <= 65_536,
+            "TOK_POOL must not retain oversized capacity {}",
+            tok_pool_cap
+        );
     }
 }

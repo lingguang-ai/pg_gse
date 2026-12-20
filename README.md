@@ -114,9 +114,9 @@ docker run -d --name pg_gse_demo -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
   pg_gse:pg19 -c shared_preload_libraries='pg_textsearch,pg_gse'
 ```
 
-### Option 2: Prebuilt Linux Release Tarball
+### Option 2: Prebuilt Release Tarball (Linux `x86_64` / `arm64` & macOS Apple Silicon `darwin-arm64`)
 
-Download the release tarball matching your PostgreSQL major version (`pg16`, `pg17`, `pg18`, or `pg19`) from [GitHub Releases](https://github.com/lingguang-ai/pg_gse/releases) and extract into `$(pg_config --pkglibdir)` / `$(pg_config --sharedir)/extension`.
+Download the release tarball matching your platform and PostgreSQL major version (`pg16`–`pg19` on Linux `x86_64`/`arm64`, `pg16`–`pg18` on macOS Apple Silicon `darwin-arm64`) from [GitHub Releases](https://github.com/lingguang-ai/pg_gse/releases) and extract `lib/` into `$(pg_config --pkglibdir)` and `extension/` into `$(pg_config --sharedir)/extension`.
 
 ### Option 3: Build From Source (`cargo-pgrx`)
 

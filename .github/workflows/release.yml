@@ -15,12 +15,17 @@ permissions:
 
 jobs:
   build-linux-packages:
-    name: Package pg_gse (PostgreSQL ${{ matrix.pg_major }}, linux-x86_64)
-    runs-on: ubuntu-latest
+    name: Package pg_gse (PostgreSQL ${{ matrix.pg_major }}, linux-${{ matrix.target.arch }})
+    runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
         pg_major: ["16", "17", "18", "19"]
+        target:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -31,7 +36,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Build & verify pg_gse for PostgreSQL ${{ matrix.pg_major }}
+      - name: Build & verify pg_gse for PostgreSQL ${{ matrix.pg_major }} (linux-${{ matrix.target.arch }})
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -39,12 +44,13 @@ jobs:
           build-args: PG_MAJOR=${{ matrix.pg_major }}
           tags: pg_gse-builder:pg${{ matrix.pg_major }}
           load: true
-          cache-from: type=gha,scope=pg${{ matrix.pg_major }}
+          cache-from: type=gha,scope=pg${{ matrix.pg_major }}-linux-${{ matrix.target.arch }}
 
       - name: Extract extension tarball
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
           PG_MAJOR: ${{ matrix.pg_major }}
+          ARCH: ${{ matrix.target.arch }}
         run: |
           mkdir -p dist/pkg/lib dist/pkg/extension
           cid=$(docker create pg_gse-builder:pg${PG_MAJOR})
@@ -53,17 +59,107 @@ jobs:
           docker rm "${cid}"
           rm -f dist/pkg/extension/pg_textsearch*
           cp LICENSE data/NOTICE.md README.md dist/pkg/
-          tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-linux-x86_64.tar.gz" -C dist/pkg .
+          tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-linux-${ARCH}.tar.gz" -C dist/pkg .
           ls -lh dist/pg_gse-*.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pg_gse-pg${{ matrix.pg_major }}
+          name: pg_gse-pg${{ matrix.pg_major }}-linux-${{ matrix.target.arch }}
+          path: dist/pg_gse-*.tar.gz
+
+  build-macos-packages:
+    name: Package pg_gse (PostgreSQL ${{ matrix.pg_major }}, darwin-arm64)
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_major: ["16", "17", "18"]
+    env:
+      PGRX_VERSION: "0.20.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg_major }} (Homebrew)
+        env:
+          PG_MAJOR: ${{ matrix.pg_major }}
+        run: |
+          brew install "postgresql@${PG_MAJOR}"
+          PG_PREFIX="$(brew --prefix "postgresql@${PG_MAJOR}")"
+          echo "${PG_PREFIX}/bin" >> "$GITHUB_PATH"
+          echo "PG_CONFIG=${PG_PREFIX}/bin/pg_config" >> "$GITHUB_ENV"
+          echo "PGRX_PG_CONFIG_PATH=${PG_PREFIX}/bin/pg_config" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain & cargo-pgrx
+        env:
+          PG_MAJOR: ${{ matrix.pg_major }}
+        run: |
+          rustup toolchain install stable --component clippy,rustfmt
+          rustup default stable
+          cargo install cargo-pgrx --version "${PGRX_VERSION}" --locked
+          cargo pgrx init "--pg${PG_MAJOR}" "${PG_CONFIG}"
+
+      - name: Lint & pure-Rust unit tests
+        env:
+          PG_MAJOR: ${{ matrix.pg_major }}
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --no-default-features --features "pg${PG_MAJOR}" -- -D warnings
+          cargo test --locked --lib --release --no-default-features --features "pg${PG_MAJOR}" -- --nocapture unit_tests
+
+      - name: Build, install & verify live PostgreSQL ${{ matrix.pg_major }} (darwin-arm64)
+        env:
+          PG_MAJOR: ${{ matrix.pg_major }}
+        run: |
+          set -eux
+          cargo pgrx install --release --no-default-features --features "pg${PG_MAJOR}" \
+            --pg-config "${PG_CONFIG}"
+          run_suite() {
+            local preload="$1"
+            local expect_shmem="$2"
+            rm -rf /tmp/pgdata /tmp/pg.log
+            initdb -D /tmp/pgdata -A trust -E UTF8 --locale=C
+            if [ -n "$preload" ]; then
+              echo "shared_preload_libraries = '$preload'" >> /tmp/pgdata/postgresql.conf
+            fi
+            pg_ctl -D /tmp/pgdata -l /tmp/pg.log -o "-k /tmp -p 55432 -h ''" -w -t 180 start
+            psql -X -h /tmp -p 55432 -d postgres -v ON_ERROR_STOP=1 -f sql/test_tokenizer.sql | tee /tmp/out1
+            grep -q '自然语言' /tmp/out1
+            grep -q '<b>人工智能</b>' /tmp/out1
+            grep -A3 'match_1' /tmp/out1 | grep -q ' t$'
+            grep -A3 'match_2' /tmp/out1 | grep -q ' f$'
+            psql -X -h /tmp -p 55432 -d postgres -v ON_ERROR_STOP=1 -f sql/test_gse_full.sql | tee /tmp/full.out
+            ! grep -q '=false$' /tmp/full.out
+            PSQL_BIN="$(which psql)" PGHOST=/tmp PGPORT=55432 PGDATABASE=postgres \
+              EXPECT_SHMEM="$expect_shmem" python3 sql/test_realtime_pool.py
+            pg_ctl -D /tmp/pgdata -m fast stop
+            rm -rf /tmp/pgdata /tmp/pg.log /tmp/out1 /tmp/full.out
+          }
+          run_suite "" "f"
+          run_suite "pg_gse" "t"
+
+      - name: Package darwin-arm64 tarball
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PG_MAJOR: ${{ matrix.pg_major }}
+        run: |
+          PKGLIBDIR="$("${PG_CONFIG}" --pkglibdir)"
+          SHAREDIR="$("${PG_CONFIG}" --sharedir)"
+          mkdir -p dist/pkg/lib dist/pkg/extension
+          cp "${PKGLIBDIR}"/pg_gse.* dist/pkg/lib/
+          cp "${SHAREDIR}"/extension/pg_gse.control dist/pkg/extension/
+          cp "${SHAREDIR}"/extension/pg_gse--*.sql dist/pkg/extension/
+          cp LICENSE data/NOTICE.md README.md dist/pkg/
+          tar -czf "dist/pg_gse-${TAG}-pg${PG_MAJOR}-darwin-arm64.tar.gz" -C dist/pkg .
+          ls -lh dist/pg_gse-*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg_gse-pg${{ matrix.pg_major }}-darwin-arm64
           path: dist/pg_gse-*.tar.gz
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-linux-packages
+    needs: [build-linux-packages, build-macos-packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

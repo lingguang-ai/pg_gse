@@ -78,6 +78,10 @@ docker run -d --name pg_gse_demo -e POSTGRES_PASSWORD=postgres -p 5432:5432 \
   pg_gse:pg19 -c shared_preload_libraries='pg_textsearch,pg_gse'
 ```
 
+### 预编译 Release 包（Linux `x86_64` / `arm64` 及 macOS Apple Silicon `darwin-arm64`）
+
+从 [GitHub Releases](https://github.com/lingguang-ai/pg_gse/releases) 下载对应平台与 PostgreSQL 主版本的压缩包（Linux `x86_64`/`arm64` 支持 PG 16–19，macOS Apple Silicon `darwin-arm64` 支持 PG 16–18），将 `lib/` 与 `extension/` 分别解压至 `$(pg_config --pkglibdir)` 与 `$(pg_config --sharedir)/extension`。
+
 ### 中文 BM25 检索示例
 
 ```sql

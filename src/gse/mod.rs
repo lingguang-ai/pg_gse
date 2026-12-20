@@ -69,7 +69,23 @@ thread_local! {
 
 #[inline]
 pub fn with_scratch<R, F: FnOnce(&mut SegmenterScratch) -> R>(f: F) -> R {
-    SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
+    SCRATCH.with(|cell| {
+        struct ScratchShrinkGuard<'a>(&'a mut SegmenterScratch);
+        impl Drop for ScratchShrinkGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.maybe_shrink();
+            }
+        }
+        let mut sc = cell.borrow_mut();
+        let guard = ScratchShrinkGuard(&mut sc);
+        f(guard.0)
+    })
+}
+
+#[cfg(test)]
+pub fn scratch_allocated_bytes() -> usize {
+    SCRATCH.with(|cell| cell.borrow().allocated_bytes())
 }
 
 /// High-level GSE engine combining shared `.rodata` base models with dynamic
